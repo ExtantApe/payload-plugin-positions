@@ -1,5 +1,27 @@
 # Changelog
 
+## Unreleased
+
+**Upgrade change: grants can’t be duplicated.** Every duplicate is now refused, for everyone, server code with `overrideAccess` included. To give someone a position, make a new grant.
+
+- If your server code duplicates grants with `payload.duplicate` or `payload.create` with `duplicateFromID`, change it to a plain `payload.create` with the fields you want.
+- The grants collection has `disableDuplicate: true`, so the admin has no Duplicate action, and Payload doesn’t offer the REST duplicate route or the GraphQL `duplicatePositionGrant` mutation. If other config turns the setting back on, the plugin still refuses.
+- `payload.create` with `duplicateFromID` gets a 403, “Grants can’t be duplicated. Make a new grant instead.” `payload.duplicate` gets Payload’s own 400, “cannot be duplicated”. The source is never looked up, so the answer is the same for any id.
+- Payload 3.92 ignores `duplicateFromID` in the query of a REST create, so that stays an ordinary create from the body sent.
+
+Tested: the full suite against a real Payload with an in-memory MongoDB (131 tests). Thirteen tests cover each duplicate path with and without `overrideAccess`, with real, unknown and badly formed ids, later host config and hooks, start-up skipped, and ordinary creates; eleven fail without the change. Not tested: SQL adapters, the admin in a browser, a live site.
+
+**Upgrade change.** An update to a grant now has to fall inside what that person may read, as well as what `canRevoke` allows. Before, `canRevoke` alone decided, and the updated grant came back in full. Who is refused now that wasn't before:
+
+- With no `canRead`, a person `canRevoke` allows but `canGrant` doesn't (when asked with no grant data) reads only their own grants, so they can now change only their own. Give them a `canRead` that returns `true` or a `where` covering the grants they look after.
+- With a `canRead` that returns a `where`, a person can change only the grants that `where` matches. A `canRead` that returns `false` or throws stops every update by that person.
+- A host that replaces or wraps the grants collection's `read` access gets the same: the rule as it stands at run time limits updates too. A throw or any answer but `true` or a real `where` is a no.
+- A holder accepting or declining their own pending grant is still allowed, as long as they can read it (they can by default).
+
+A refused update gets a 403 with no grant data, and leaves the row, `updatedAt` and the history as they were. This applies over REST, GraphQL and the Local API with `overrideAccess: false`. Server code with `overrideAccess` and the expiry sweep are unchanged.
+
+Tested: the full suite against a real Payload with an in-memory MongoDB (118 tests). New tests cover REST PATCH by id and by `where`, duplicate, the Local API and GraphQL, with no `canRead`, a `canRead` where, a `canRead` that throws or answers `false`, and a host-wrapped read rule; both fail on 0.2.1. Not tested: SQL adapters, the admin in a browser, versions and drafts (the plugin doesn't turn them on).
+
 ## 0.2.1 (2026-11-26)
 
 - A write refused for a missing transaction (the database stopped handing them out, or server code passed `disableTransaction`) now throws a 403 whose data is exactly `{ refusal: 'transactions-required' }`. The message is unchanged. Review tools such as whitehat count only that shape, or a bare 401, 403 or 404, as a refusal, so this guard showed as not checked before. Tested: the no-transaction test now checks the shape (115 in all); it fails on the old code. Not tested: a live site.

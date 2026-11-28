@@ -88,11 +88,11 @@ export type PositionsOptions = {
    * the new grant's data when a grant is created.
    */
   canGrant?: (args: AccessArgs) => boolean | Promise<boolean>
-  /** Who may revoke, pause or shorten a grant. Default: whoever `canGrant` allows. Fails closed the same way. Resuming a grant or moving its end date later or to none always needs `canGrant` too, and the veto. */
+  /** Who may revoke, pause or shorten a grant. Default: whoever `canGrant` allows. Fails closed the same way. Only grants the person can also read can be changed: the read rule limits every update. Resuming a grant or moving its end date later or to none always needs `canGrant` too, and the veto. */
   canRevoke?: (args: AccessArgs) => boolean | Promise<boolean>
   /**
    * Who may read grants. Default: anyone `canGrant` allows reads all; everyone else reads only their own. May return a
-   * Payload `where` to narrow what is visible.
+   * Payload `where` to narrow what is visible. Updates are limited the same way: nobody changes a grant they can't read.
    */
   canRead?: (args: Omit<AccessArgs, 'data'>) => boolean | Where | Promise<boolean | Where>
   /**

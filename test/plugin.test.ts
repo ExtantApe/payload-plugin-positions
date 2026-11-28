@@ -100,6 +100,19 @@ beforeAll(async () => {
           seen.revoke?.push(a)
           return ['staff', 'revoker'].includes((a.user as U).level ?? '')
         },
+        // Updates stay inside reads, so the revoke-only account reads every grant. Everyone else reads as the default
+        // does: all for a granter, their own otherwise. The default itself is covered by its own instance below.
+        canRead: (a) => {
+          const level = (a.user as U).level ?? ''
+          if (level === 'revoker') return true
+          let granter: unknown = false
+          try {
+            granter = answers.canGrant ? answers.canGrant() : ['staff', 'scoped'].includes(level)
+          } catch {
+            granter = false
+          }
+          return granter === true ? true : ({ holder: { equals: a.user.id } } as never)
+        },
         allowSelfGrant: false,
         canReadPrivate: ({ user, grant }) => {
           const level = (user as U).level
@@ -1987,5 +2000,403 @@ describe('ninth review fixes: the lock follows host hooks, opt-out mode never bu
       expect(await wrap(new ValidationError({ errors: [{ path: 'scopeId', message: 'bad' }] } as never))).not.toBe(HOLDS_MSG)
       expect(await wrap(err({ code: 112 }), 'users')).toBe('boom')
     })
+  })
+})
+
+describe('updates stay inside what the person can read', () => {
+  const withEmail = async (u: U) => (await payload.findByID({ collection: 'users', id: u.id })) as never as U & { email: string }
+  /** The cache key of each extra instance, so REST calls reach that instance and not the shared one. */
+  const keys = new WeakMap<Payload, string>()
+  const call = async (p: Payload, u: U & { email?: string }, path: string, method: string, body?: unknown) => {
+    const token = (await p.login({ collection: 'users', data: { email: u.email ?? '', password: PW } })).token!
+    const res = await handleEndpoints({
+      config: p.config as never,
+      payloadInstanceCacheKey: keys.get(p),
+      request: new Request(`https://site.example/api${path}`, {
+        method,
+        headers: { Authorization: `JWT ${token}`, 'content-type': 'application/json' },
+        body: body === undefined ? undefined : JSON.stringify(body),
+      }),
+    })
+    return { status: res.status, text: await res.text() }
+  }
+  const gql = async (p: Payload, u: U, source: string) => {
+    const { schema } = configToSchema(p.config)
+    const req = await createLocalReq({ user: as(u) }, p)
+    req.user = as(u)
+    return graphql({ schema, source, contextValue: { req } })
+  }
+  const row = async (p: Payload, id: string | number) =>
+    JSON.stringify(await p.findByID({ collection: 'position-grants' as never, id: id as never, depth: 0, overrideAccess: true }))
+  const rows = async (p: Payload) => (await p.find({ collection: 'position-grant-history' as never, pagination: false, overrideAccess: true })).totalDocs
+  /** Every write path that hands back a grant, run by `u` against grant `id`. Each must refuse, give back no grant field, and leave the row and history alone. */
+  const expectNoWayIn = async (p: Payload, u: U & { email?: string }, id: string | number, holder: string | number) => {
+    const before = await row(p, id)
+    const history0 = await rows(p)
+    const showsGrant = (text: string) => text.includes(String(holder)) || /"position"|"scopeId"|"status"|"updatedAt"/.test(text)
+    for (const body of [{}, { status: 'active' }, { status: 'paused' }, { status: 'revoked' }, { endsAt: iso(2 * DAY) }]) {
+      const res = await call(p, u, `/position-grants/${id}`, 'PATCH', body)
+      expect(res.status, JSON.stringify(body)).toBeGreaterThanOrEqual(400)
+      expect(showsGrant(res.text), res.text).toBe(false)
+    }
+    const bulk = await call(p, u, `/position-grants?where[id][equals]=${id}`, 'PATCH', {})
+    expect(bulk.status).toBeGreaterThanOrEqual(400)
+    expect(showsGrant(bulk.text), bulk.text).toBe(false)
+    const dup = await call(p, u, `/position-grants/${id}/duplicate`, 'POST', {})
+    expect(dup.status).toBeGreaterThanOrEqual(400)
+    expect(showsGrant(dup.text), dup.text).toBe(false)
+    for (const data of [{}, { status: 'revoked' }])
+      expect(await refused(p.update({ collection: 'position-grants' as never, id: id as never, data: data as never, user: as(u), overrideAccess: false })), JSON.stringify(data)).toBeTruthy()
+    for (const data of ['{}', '{ status: revoked }']) {
+      const out = await gql(p, u, `mutation { updatePositionGrant(id: "${id}", data: ${data}) { id holder { id } position scopeId status updatedAt } }`)
+      expect(out.data?.updatePositionGrant ?? null, data).toBeNull()
+      expect(out.errors?.length, data).toBeGreaterThan(0)
+    }
+    expect(await row(p, id)).toBe(before)
+    expect(await rows(p)).toBe(history0)
+  }
+
+  /** A separate site with users that carry a level, so a test can pick the plugin's options. Closed in a `finally`. */
+  const withSite = async (key: string, options: Partial<Parameters<typeof positions>[0]>, extra: ((c: never) => never)[], fn: (p: Payload, mk: (email: string, level: string) => Promise<U & { email: string }>) => Promise<void>, start?: { disableOnInit: boolean }) => {
+    const site = await buildConfig({
+      secret: 'test-secret-not-for-production',
+      telemetry: false,
+      typescript: { autoGenerate: false },
+      db: mongooseAdapter({ url: mongo.getUri(key) }),
+      collections: [{ slug: 'users', auth: true, fields: [{ name: 'level', type: 'text' }] }],
+      plugins: [positions({ positionTypes: [{ value: 'editor' }], scopeKinds: [{ value: 'project' }], refuseGrant: false, ...options }), ...(extra as never[])],
+    })
+    try {
+      const p = await getPayload({ config: site, key, ...start })
+      keys.set(p, key)
+      await settle(p)
+      await fn(p, async (email, level) => ({ ...((await p.create({ collection: 'users', data: { email, password: PW, level } as never })) as unknown as U), email }))
+    } finally {
+      await close(site, key)
+    }
+  }
+  const liveOn = async (p: Payload, by: U, holder: U, scopeId: string) => {
+    const g = (await p.create({ collection: 'position-grants' as never, data: { holder: holder.id, position: 'editor', scopeKind: 'project', scopeId } as never, user: as(by), overrideAccess: false })) as never as { id: string }
+    await p.update({ collection: 'position-grants' as never, id: g.id as never, data: { status: 'active' } as never, overrideAccess: true })
+    return g
+  }
+  const statusOn = async (p: Payload, id: string) => ((await p.findByID({ collection: 'position-grants' as never, id: id as never, overrideAccess: true })) as never as { status: string }).status
+
+  it('with no canRead, a revoke-only person reads and changes only their own grants; a granter still revokes any', async () => {
+    await withSite(
+      'readdefault',
+      { canGrant: (a) => (a.user as U).level === 'staff', canRevoke: (a) => ['staff', 'revoker'].includes((a.user as U).level ?? '') },
+      [],
+      async (p, mk) => {
+        const boss = await mk('boss@example.com', 'staff')
+        const rev = await mk('rev@example.com', 'revoker')
+        const holder = await mk('holder@example.com', 'member')
+        const theirs = await liveOn(p, boss, holder, 'p-1')
+        await expectNoWayIn(p, rev, theirs.id, holder.id)
+        expect((await call(p, rev, `/position-grants/${theirs.id}`, 'GET')).status).toBe(404)
+        const own = await liveOn(p, boss, rev, 'p-1')
+        const res = await call(p, rev, `/position-grants/${own.id}`, 'PATCH', { status: 'revoked' })
+        expect(res.status, res.text).toBe(200)
+        expect(await statusOn(p, own.id)).toBe('revoked')
+        const out = await gql(p, boss, `mutation { updatePositionGrant(id: "${theirs.id}", data: { status: paused }) { id status } }`)
+        expect(out.errors ?? []).toEqual([])
+        expect(await statusOn(p, theirs.id)).toBe('paused')
+      },
+    )
+  })
+
+  it('keeps a holder’s accept and decline of their own pending grant working', async () => {
+    const a = (await grant(base())) as never as { id: string }
+    expect((await call(payload, await withEmail(alice), `/position-grants/${a.id}`, 'PATCH', { status: 'active' })).status).toBe(200)
+    const b = (await grant({ ...base(), scopeId: 'p-2' })) as never as { id: string }
+    expect((await call(payload, await withEmail(alice), `/position-grants/${b.id}`, 'PATCH', { status: 'revoked' })).status).toBe(200)
+    // A holder can't touch someone else's pending grant either.
+    const c = (await grant({ ...base(), holder: other.id })) as never as { id: string }
+    await expectNoWayIn(payload, await withEmail(alice), c.id, other.id)
+  })
+
+  describe('grants are never duplicated', () => {
+    const NO_COPY = 'Grants can’t be duplicated. Make a new grant instead.'
+    /** Well formed, and no such row. */
+    const MADE_UP = 'f'.repeat(24)
+    type Ctx = {
+      p: Payload
+      boss: U & { email: string }
+      lead: U & { email: string }
+      holder: U & { email: string }
+      /** A revoked grant in the given scope, made by server code: nothing about the data would stop a copy of it. */
+      ended: (scopeId: string) => Promise<{ id: string }>
+      count: () => Promise<number>
+    }
+    const state: { before: number } = { before: 0 }
+    type HostCollection = { slug: string; disableDuplicate?: boolean; hooks?: { beforeOperation?: unknown[] } }
+    /** A host plugin that runs after this one and changes the grants collection. */
+    const hostChange = (change: (c: HostCollection) => HostCollection) => (config: never) => {
+      const c0 = config as { collections: HostCollection[] }
+      return { ...c0, collections: c0.collections.map((c) => (c.slug === 'position-grants' ? change(c) : c)) } as never
+    }
+    /** `lead` grants in p-1 only, and is allowed when no scope is named. */
+    const withScoped = async (key: string, extra: ((c: never) => never)[], fn: (c: Ctx) => Promise<void>, start?: { disableOnInit: boolean }) => {
+      state.before = 0
+      await withSite(
+        key,
+        {
+          canGrant: (a) => {
+            if ((a.user as U).level === 'staff') return true
+            return (a.user as U).level === 'lead' && (!a.data?.scopeId || a.data.scopeId === 'p-1')
+          },
+          canRead: (a) => (['staff', 'lead'].includes((a.user as U).level ?? '') ? true : ({ holder: { equals: a.user.id } } as never)),
+          audit: {
+            beforeGrant: () => {
+              state.before++
+            },
+          },
+        },
+        extra,
+        async (p, mk) => {
+          const boss = await mk('boss@example.com', 'staff')
+          const lead = await mk('lead@example.com', 'lead')
+          const holder = await mk('holder@example.com', 'member')
+          const ended = async (scopeId: string) => {
+            const g = (await p.create({ collection: 'position-grants' as never, data: { holder: holder.id, position: 'editor', scopeKind: 'project', scopeId } as never, overrideAccess: true })) as never as { id: string }
+            await p.update({ collection: 'position-grants' as never, id: g.id as never, data: { status: 'revoked' } as never, overrideAccess: true })
+            return g
+          }
+          const count = async () => (await p.count({ collection: 'position-grants' as never, overrideAccess: true })).totalDocs
+          await fn({ p, boss, lead, holder, ended, count })
+        },
+        start,
+      )
+    }
+    const answerOf = async (run: Promise<unknown>) => {
+      const e = (await run.then(() => null, (err: unknown) => err)) as { message?: string; status?: number } | null
+      return e ? `${e.status} ${e.message}` : 'went through'
+    }
+    /** Every way to ask for a duplicate. Each returns what the caller is told. */
+    const paths = ({ p, holder }: Ctx, who: U & { email: string }) => {
+      const grants = 'position-grants' as never
+      const local = (id: string, overrideAccess: boolean) => ({ collection: grants, user: as(who), overrideAccess, id: id as never })
+      const viaCreate = (id: string, overrideAccess: boolean) => ({ collection: grants, user: as(who), overrideAccess, data: {} as never, duplicateFromID: id as never })
+      return {
+        rest: async (id: string) => {
+          const res = await call(p, who, `/position-grants/${id}/duplicate`, 'POST', {})
+          return `${res.status} ${res.text}`
+        },
+        graphql: async (id: string) => {
+          const out = await gql(p, who, `mutation { duplicatePositionGrant(id: "${id}", data: { holder: "${holder.id}", position: editor }) { id scopeId status } }`)
+          expect(out.data?.duplicatePositionGrant ?? null).toBeNull()
+          return (out.errors ?? []).map((e) => e.message).join('; ') || 'went through'
+        },
+        localDuplicate: (id: string) => answerOf(p.duplicate(local(id, false))),
+        localDuplicateOverride: (id: string) => answerOf(p.duplicate(local(id, true))),
+        serverDuplicate: (id: string) => answerOf(p.duplicate({ collection: grants, id: id as never })),
+        localCreate: (id: string) => answerOf(p.create(viaCreate(id, false))),
+        localCreateOverride: (id: string) => answerOf(p.create(viaCreate(id, true))),
+        serverCreate: (id: string) => answerOf(p.create({ collection: grants, data: { holder: holder.id, position: 'editor', scopeKind: 'project', scopeId: 'p-8' } as never, duplicateFromID: id as never })),
+      }
+    }
+    type Path = keyof ReturnType<typeof paths>
+    /**
+     * One path, run against a real id, a made-up one and a badly formed one: refused with one answer, the source never
+     * looked up, no grant or history row written, no audit hook run, and the source unchanged.
+     */
+    const expectRefused = async (c: Ctx, who: U & { email: string }, name: Path, id: string, says: RegExp) => {
+      const before = await row(c.p, id)
+      const n = await c.count()
+      const h = await rows(c.p)
+      const audits = state.before
+      const spies = [vi.spyOn(c.p.db, 'findOne'), vi.spyOn(c.p.db, 'find')]
+      const answers: string[] = []
+      try {
+        for (const from of [id, MADE_UP, 'nope']) answers.push((await paths(c, who)[name](from)).split(from).join('<id>'))
+        const read = spies.flatMap((spy) => spy.mock.calls as unknown as [{ collection?: string }][]).filter(([a]) => a.collection === 'position-grants')
+        expect(read, name).toEqual([])
+      } finally {
+        for (const spy of spies) spy.mockRestore()
+      }
+      expect(answers[0], name).toMatch(says)
+      expect(answers[1], name).toBe(answers[0])
+      expect(answers[2], name).toBe(answers[0])
+      expect(await c.count(), name).toBe(n)
+      expect(await rows(c.p), name).toBe(h)
+      expect(await row(c.p, id), name).toBe(before)
+      expect(state.before, name).toBe(audits)
+    }
+    const LOCAL_CREATES: Path[] = ['localCreate', 'localCreateOverride', 'serverCreate']
+    const LOCAL_DUPLICATES: Path[] = ['localDuplicate', 'localDuplicateOverride', 'serverDuplicate']
+    const ours = new RegExp(`^403 .*${NO_COPY}`)
+    const turnedOff = /^400 .*cannot be duplicated/
+
+    it('has duplication turned off, so the REST route and the GraphQL mutation don’t exist', async () => {
+      await withScoped('nocopyoff', [], async (c) => {
+        expect(c.p.config.collections.find((x) => (x.slug as string) === 'position-grants')?.disableDuplicate).toBe(true)
+        const source = await c.ended('p-1')
+        for (const who of [c.boss, c.lead]) {
+          await expectRefused(c, who, 'rest', source.id, /^404 /)
+          await expectRefused(c, who, 'graphql', source.id, /Cannot query field "duplicatePositionGrant"/)
+        }
+      })
+    })
+
+    for (const name of LOCAL_DUPLICATES)
+      it(`refuses ${name} through the Local API`, async () => {
+        await withScoped(`nocopy${name.toLowerCase()}`, [], async (c) => {
+          const source = await c.ended('p-1')
+          await expectRefused(c, c.boss, name, source.id, turnedOff)
+        })
+      })
+
+    for (const name of LOCAL_CREATES)
+      it(`refuses ${name} with duplicateFromID`, async () => {
+        await withScoped(`nocopy${name.toLowerCase()}`, [], async (c) => {
+          const source = await c.ended('p-1')
+          await expectRefused(c, c.boss, name, source.id, ours)
+        })
+      })
+
+    it('never copies over REST create with duplicateFromID in the query', async () => {
+      await withScoped('nocopyquery', [], async (c) => {
+        const source = await c.ended('p-2')
+        const n = await c.count()
+        const h = await rows(c.p)
+        const answers: string[] = []
+        for (const from of [source.id, MADE_UP, 'nope']) {
+          const res = await call(c.p, c.boss, `/position-grants?duplicateFromID=${from}`, 'POST', {})
+          answers.push(`${res.status} ${res.text}`)
+        }
+        expect(answers[0]).toMatch(/^403 .*Unknown position/)
+        expect(new Set(answers).size).toBe(1)
+        expect(await c.count()).toBe(n)
+        expect(await rows(c.p)).toBe(h)
+        // Payload 3.92 ignores the query here, so a full body is an ordinary create, judged and saved as sent.
+        const body = { holder: c.holder.id, position: 'editor', scopeKind: 'project' }
+        const outside = await call(c.p, c.lead, `/position-grants?duplicateFromID=${source.id}`, 'POST', { ...body, scopeId: 'p-3' })
+        expect(outside.status, outside.text).toBe(403)
+        const made = await call(c.p, c.lead, `/position-grants?duplicateFromID=${source.id}`, 'POST', { ...body, scopeId: 'p-1' })
+        expect(made.status, made.text).toBe(201)
+        expect((JSON.parse(made.text) as { doc: unknown }).doc).toMatchObject({ scopeId: 'p-1', status: 'pending' })
+        expect(await c.count()).toBe(n + 1)
+      })
+    })
+
+    for (const disableOnInit of [false, true])
+      it(`still refuses every path when the host turns disableDuplicate off${disableOnInit ? ', with start-up skipped' : ''}`, async () => {
+        await withScoped(
+          `nocopyhost${disableOnInit ? 'skip' : ''}`,
+          [hostChange((c) => ({ ...c, disableDuplicate: false, hooks: { ...c.hooks, beforeOperation: [...(c.hooks?.beforeOperation ?? []), () => undefined] } }))],
+          async (c) => {
+            const source = await c.ended('p-1')
+            for (const who of [c.boss, c.lead]) {
+              // The REST route was built from the host's setting, so it reaches the plugin's refusal. The test builds the
+              // GraphQL schema from the config as it is now, which has the mutation only when start-up was skipped.
+              await expectRefused(c, who, 'rest', source.id, ours)
+              await expectRefused(c, who, 'graphql', source.id, disableOnInit ? new RegExp(NO_COPY) : /Cannot query field "duplicatePositionGrant"/)
+            }
+            // Start-up turns the setting back on, so Payload answers Local duplicates itself. Without it, the plugin does.
+            for (const name of LOCAL_DUPLICATES) await expectRefused(c, c.boss, name, source.id, disableOnInit ? ours : turnedOff)
+            for (const name of LOCAL_CREATES) await expectRefused(c, c.boss, name, source.id, ours)
+          },
+          { disableOnInit },
+        )
+      })
+
+    for (const kept of [true, false])
+      it(`refuses a create that a later host hook turns into a duplicate${kept ? '' : ', even when the host replaces the other hooks'}`, async () => {
+        const mode: { from?: string } = {}
+        const addsSource = ({ args, operation }: { args: object; operation: string }) => (operation === 'create' && mode.from ? { ...args, duplicateFromID: mode.from } : args)
+        await withScoped(
+          `nocopylate${kept ? 'kept' : 'replaced'}`,
+          [hostChange((c) => ({ ...c, disableDuplicate: false, hooks: { ...c.hooks, beforeOperation: [...(kept ? (c.hooks?.beforeOperation ?? []) : []), addsSource] } }))],
+          async (c) => {
+            const source = await c.ended('p-1')
+            const n = await c.count()
+            mode.from = source.id
+            const res = await call(c.p, c.boss, '/position-grants', 'POST', { holder: c.holder.id, position: 'editor', scopeKind: 'project', scopeId: 'p-2' })
+            expect(res.status, res.text).toBe(403)
+            expect(res.text).toContain(NO_COPY)
+            expect(await answerOf(c.p.create({ collection: 'position-grants' as never, data: {} as never, overrideAccess: true }))).toMatch(ours)
+            expect(await c.count()).toBe(n)
+          },
+        )
+      })
+
+    it('creates as usual over every create path, with create access judging the data sent', async () => {
+      await withScoped('nocopycreate', [], async ({ p, lead, holder, count }) => {
+        const grants = 'position-grants' as never
+        const data = (scopeId: string) => ({ holder: holder.id, position: 'editor', scopeKind: 'project', scopeId })
+        const local = (scopeId: string) => p.create({ collection: grants, data: data(scopeId) as never, user: as(lead), overrideAccess: false })
+        const mutation = (scopeId: string) => gql(p, lead, `mutation { createPositionGrant(data: { holder: "${holder.id}", position: editor, scopeKind: project, scopeId: "${scopeId}" }) { id scopeId status } }`)
+        expect((await call(p, lead, '/position-grants', 'POST', data('p-2'))).status).toBe(403)
+        expect(await refused(local('p-2'))).toMatch(/not allowed/i)
+        expect((await mutation('p-2')).errors?.[0]?.message).toMatch(/not allowed/i)
+        expect(await count()).toBe(0)
+        const end = async () => {
+          const all = await p.find({ collection: grants, where: { status: { equals: 'pending' } }, pagination: false, overrideAccess: true })
+          expect(all.docs).toHaveLength(1)
+          await p.update({ collection: grants, id: all.docs[0]!.id as never, data: { status: 'revoked' } as never, overrideAccess: true })
+        }
+        const rest = await call(p, lead, '/position-grants', 'POST', data('p-1'))
+        expect(rest.status, rest.text).toBe(201)
+        await end()
+        await local('p-1')
+        await end()
+        expect((await mutation('p-1')).errors ?? []).toEqual([])
+        await end()
+        await p.create({ collection: grants, data: data('p-2') as never })
+        await end()
+        expect(await count()).toBe(4)
+      })
+    })
+  })
+
+  it('applies a canRead where, a throwing canRead and the host’s own read rule to updates', async () => {
+    const mode: { v: 'where' | 'throw' | 'false' } = { v: 'where' }
+    // The host narrows reads further for one kind of account, after the plugin.
+    const hostRead = (config: never) => {
+      const c0 = config as { collections: { slug: string; access?: { read?: (args: never) => unknown } }[] }
+      return {
+        ...c0,
+        collections: c0.collections.map((c) => {
+          if (c.slug !== 'position-grants') return c
+          const read = c.access!.read!
+          return { ...c, access: { ...c.access, read: async (args: never) => ((args as { req: { user: U | null } }).req.user?.level === 'audited' ? { scopeId: { equals: 'p-1' } } : read(args)) } }
+        }),
+      } as never
+    }
+    await withSite(
+      'readlimits',
+      {
+        canGrant: (a) => (a.user as U).level === 'staff',
+        canRevoke: (a) => ['staff', 'revoker', 'audited'].includes((a.user as U).level ?? ''),
+        canRead: (a) => {
+          const level = (a.user as U).level
+          if (level === 'staff' || level === 'audited') return true
+          if (level !== 'revoker') return { holder: { equals: a.user.id } } as never
+          if (mode.v === 'throw') throw new Error('unsure')
+          return mode.v === 'false' ? false : ({ scopeId: { equals: 'p-1' } } as never)
+        },
+      },
+      [hostRead],
+      async (p, mk) => {
+        const boss = await mk('boss@example.com', 'staff')
+        const rev = await mk('rev@example.com', 'revoker')
+        const aud = await mk('aud@example.com', 'audited')
+        const holder = await mk('holder@example.com', 'member')
+        const inside = await liveOn(p, boss, holder, 'p-1')
+        const outside = await liveOn(p, boss, holder, 'p-2')
+        await expectNoWayIn(p, rev, outside.id, holder.id)
+        await expectNoWayIn(p, aud, outside.id, holder.id)
+        mode.v = 'throw'
+        await expectNoWayIn(p, rev, inside.id, holder.id)
+        mode.v = 'false'
+        await expectNoWayIn(p, rev, inside.id, holder.id)
+        mode.v = 'where'
+        const paused = await call(p, rev, `/position-grants/${inside.id}`, 'PATCH', { status: 'paused' })
+        expect(paused.status, paused.text).toBe(200)
+        const revoked = await call(p, aud, `/position-grants/${inside.id}`, 'PATCH', { status: 'revoked' })
+        expect(revoked.status, revoked.text).toBe(200)
+        expect(await statusOn(p, inside.id)).toBe('revoked')
+      },
+    )
   })
 })
