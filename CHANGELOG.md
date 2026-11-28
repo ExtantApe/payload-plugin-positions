@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.2.2 (2026-11-28)
 
 **Upgrade change: grants can’t be duplicated.** Every duplicate is now refused, for everyone, server code with `overrideAccess` included. To give someone a position, make a new grant.
 
@@ -21,6 +21,8 @@ Tested: the full suite against a real Payload with an in-memory MongoDB (131 tes
 A refused update gets a 403 with no grant data, and leaves the row, `updatedAt` and the history as they were. This applies over REST, GraphQL and the Local API with `overrideAccess: false`. Server code with `overrideAccess` and the expiry sweep are unchanged.
 
 Tested: the full suite against a real Payload with an in-memory MongoDB (118 tests). New tests cover REST PATCH by id and by `where`, duplicate, the Local API and GraphQL, with no `canRead`, a `canRead` where, a `canRead` that throws or answers `false`, and a host-wrapped read rule; both fail on 0.2.1. Not tested: SQL adapters, the admin in a browser, versions and drafts (the plugin doesn't turn them on).
+
+- The Payload dev dependencies used by the tests move to 3.94.2, which brings mongoose 8.24.7 and clears `npm audit`. The peer range is unchanged, and mongoose isn't in the published package. Tested: the full suite (131 tests) and the typecheck on 3.94.2. Not tested: a host app on 3.94.2.
 
 ## 0.2.1 (2026-11-26)
 
