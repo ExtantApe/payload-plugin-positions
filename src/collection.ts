@@ -1,6 +1,6 @@
 import { AsyncLocalStorage } from 'node:async_hooks'
 
-import { APIError, Forbidden, ValidationError, type CollectionBeforeChangeHook, type CollectionConfig, type PayloadRequest, type Where } from 'payload'
+import { APIError, Forbidden, ValidationError, type CollectionBeforeChangeHook, type CollectionBeforeOperationHook, type CollectionConfig, type PayloadRequest, type Where } from 'payload'
 
 import { idOf } from './helpers.js'
 import {
@@ -19,6 +19,8 @@ const refuse = (message: string) => new APIError(message, 403, undefined, true)
 const HOLDS = 'That account already holds this position here.'
 const PENDING = 'A grant is set to pending by the plugin only.'
 const GENERAL = 'This position can’t be granted.'
+const NO_COPY = 'Grants can’t be duplicated. Make a new grant instead.'
+const NO_COPY_HOOK = Symbol.for('positions.noCopy')
 const CLAIM = Symbol.for('positions.claim')
 const LIVE: PositionStatus[] = ['pending', 'active', 'paused']
 /** Payload's own where operators (`validOperators` in payload 3.92). Any other key under a field is not an operator, and the answer is no. */
@@ -109,6 +111,19 @@ async function exactlyTrue(check: () => unknown): Promise<boolean> {
     return false
   }
 }
+
+/**
+ * Grants are never duplicated, by anyone, server code included. Every duplicate (REST, GraphQL, `payload.duplicate` and
+ * `payload.create` with `duplicateFromID`) is a create that carries `duplicateFromID`. This runs before Payload reads the
+ * source, so the answer is the same whether or not that id exists. The test for it is Payload's own.
+ */
+const noCopy: CollectionBeforeOperationHook = Object.assign(
+  ({ args, operation }: Parameters<CollectionBeforeOperationHook>[0]) => {
+    const from = (args as { duplicateFromID?: unknown }).duplicateFromID
+    if (operation === 'create' && from !== undefined && from !== null) throw refuse(NO_COPY)
+  },
+  { [NO_COPY_HOOK]: true },
+)
 
 const normalize = (doc: Record<string, unknown>): PositionGrant => ({
   ...(doc as unknown as PositionGrant),
@@ -206,6 +221,43 @@ export function positionCollections(opts: Required<Pick<PositionsOptions, 'users
     throw new APIError('This can’t be done right now.', 403, { refusal: 'transactions-required' }, true)
   }
 
+  /** Who may read grants: the host's `canRead`, or by default anyone `canGrant` allows reads all and everyone else their own. */
+  async function readGrants(req: PayloadRequest): Promise<boolean | Where> {
+    const user = signedIn(req)
+    if (!user) return false
+    if (opts.canRead) {
+      try {
+        const answer = await opts.canRead({ req, user })
+        return answer === true ? true : isWhere(answer) ? (usesOnGrants(answer, userPathOf(req)) ? answer : NO_ROWS) : false
+      } catch {
+        return false
+      }
+    }
+    if (await canGrant(req)) return true
+    return { holder: { equals: user.id } }
+  }
+  /**
+   * The read rule the grants collection has right now, which is `readGrants` unless the host replaced or wrapped it.
+   * A throw, a missing rule or any answer but `true` or a real where is no.
+   */
+  async function readNow(req: PayloadRequest, id: unknown): Promise<boolean | Where> {
+    try {
+      const rule = (req.payload.collections as unknown as Record<string, { config?: { access?: { read?: (args: unknown) => unknown } } }>)[GRANTS]?.config?.access?.read
+      if (typeof rule !== 'function') return false
+      const answer = await rule({ req, id })
+      return answer === true ? true : isWhere(answer) ? answer : false
+    } catch {
+      return false
+    }
+  }
+  /** Both limits at once: no when either says no. */
+  const within = (a: boolean | Where, b: boolean | Where): boolean | Where => {
+    if (a === false || b === false) return false
+    if (a === true) return b
+    if (b === true) return a
+    return { and: [a, b] }
+  }
+
   const run = async (name: keyof NonNullable<PositionsOptions['audit']>, event: AuditEvent, mustPass: boolean) => {
     const hook: AuditHook | undefined = opts.audit?.[name]
     if (!hook) return
@@ -285,6 +337,8 @@ export function positionCollections(opts: Required<Pick<PositionsOptions, 'users
   const grants: CollectionConfig = {
     slug: GRANTS,
     labels: { singular: 'Position grant', plural: 'Position grants' },
+    // Hides the admin's Duplicate button and turns off Payload's duplicate routes. `noCopy` refuses even if this is changed.
+    disableDuplicate: true,
     admin: {
       group: opts.adminGroup ?? 'Accounts',
       useAsTitle: 'position',
@@ -294,27 +348,21 @@ export function positionCollections(opts: Required<Pick<PositionsOptions, 'users
     },
     access: {
       create: ({ req, data }) => canGrant(req, { data: data as Partial<PositionGrant>, change: 'grant' }),
+      // An update hands back the record it changed, so it can never reach further than reading does. The read rule is
+      // the collection's as it stands at run time, the host's own included, and anything but `true` or a real where is no.
       update: async ({ req, id, data }) => {
-        if (await canRevoke(req, { id, data: data as Partial<PositionGrant> })) return true
-        // A holder may touch only their own pending grant (to accept or decline it); the hook narrows it further.
-        const user = signedIn(req)
-        return user ? ({ and: [{ holder: { equals: user.id } }, { status: { equals: 'pending' } }] } as Where) : false
+        let write: boolean | Where = false
+        if (await canRevoke(req, { id, data: data as Partial<PositionGrant> })) write = true
+        else {
+          // A holder may touch only their own pending grant (to accept or decline it); the hook narrows it further.
+          const user = signedIn(req)
+          if (user) write = { and: [{ holder: { equals: user.id } }, { status: { equals: 'pending' } }] } as Where
+        }
+        if (write === false) return false
+        return within(write, await readNow(req, id))
       },
       delete: () => false,
-      read: async ({ req }) => {
-        const user = signedIn(req)
-        if (!user) return false
-        if (opts.canRead) {
-          try {
-            const answer = await opts.canRead({ req, user })
-            return answer === true ? true : isWhere(answer) ? (usesOnGrants(answer, userPathOf(req)) ? answer : NO_ROWS) : false
-          } catch {
-            return false
-          }
-        }
-        if (await canGrant(req)) return true
-        return { holder: { equals: user.id } }
-      },
+      read: ({ req }) => readGrants(req),
     },
     fields: [
       { name: 'holder', type: 'relationship', relationTo: users as never, required: true, index: true, admin: { description: 'The account that holds the position.' } },
@@ -370,6 +418,7 @@ export function positionCollections(opts: Required<Pick<PositionsOptions, 'users
       // A bulk update (a `where`, no id) is refused before access and before any other hook. Payload's bulk update catches each row's
       // error and commits, so a refused accept would keep the write lock's `updatedAt` bump and show which holders were vetoed.
       beforeOperation: [
+        noCopy,
         ({ args, operation }) => {
           const a = args as { where?: unknown; id?: unknown }
           if (operation === 'update' && a.id === undefined && a.where !== undefined) throw refuse('Grants are changed one at a time. Update each grant by its id.')
@@ -608,6 +657,18 @@ export function claimLast(payload: { collections?: Record<string, unknown> }): v
   if (!hooks || !list) return
   const mine = list.filter((h) => (h as Record<symbol, unknown>)[CLAIM])
   hooks.beforeChange = [...list.filter((h) => !(h as Record<symbol, unknown>)[CLAIM]), ...mine]
+}
+
+/**
+ * Puts the duplicate rule back after the host's config has been built: `disableDuplicate` stays on, and the refusal also
+ * runs after any `beforeOperation` hook added later, so one that adds `duplicateFromID` is refused too.
+ */
+export function keepNoCopy(payload: { collections?: Record<string, unknown> }): void {
+  const config = (payload.collections?.[GRANTS] as { config?: { disableDuplicate?: boolean; hooks?: { beforeOperation?: CollectionBeforeOperationHook[] } } } | undefined)?.config
+  if (!config) return
+  config.disableDuplicate = true
+  const rest = (config.hooks?.beforeOperation ?? []).filter((h) => !(h as unknown as Record<symbol, unknown>)[NO_COPY_HOOK])
+  config.hooks = { ...config.hooks, beforeOperation: [noCopy, ...rest, noCopy] }
 }
 
 const names = (v: unknown) => /liveKey/.test(typeof v === 'string' ? v : v && typeof v === 'object' ? JSON.stringify(v) : '')

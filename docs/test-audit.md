@@ -2,6 +2,19 @@
 
 Kept by this repo's owning session, per `~/Code/CLAUDE.md`, "Test self-audits". Newest first.
 
+## 2026-11-27: grants can't be duplicated
+
+- Promise checked: no duplicate of a grant is ever made, by a person or server code, over any path. A refusal writes nothing, looks nothing up and answers the same for any id. Ordinary creates work, and create access sees their data.
+- Added (131 tests): `disableDuplicate` on; the REST duplicate route and GraphQL mutation for a full and a scoped granter; `payload.duplicate` and `payload.create` with `duplicateFromID`, each with a user with and without `overrideAccess` and as plain server code. Each path runs with a real, an unknown and a badly formed id and checks one answer, no database read of grants, no grant or history row, no `beforeGrant` call and an unchanged source. Also: REST create with `duplicateFromID` in the query (never a copy, an ordinary create from the body); host config that turns `disableDuplicate` off, with and without start-up; a later host hook that adds `duplicateFromID`, with the other hooks kept and replaced; ordinary creates over REST, GraphQL, the Local API and server code, refused outside a scoped granter's scope. Checked by reverting the source change: eleven of the thirteen tests fail (the REST query and ordinary create tests cover behaviour that already worked).
+- Skipped: a later hook that adds `duplicateFromID` with `disableDuplicate` off and start-up skipped (documented limit), SQL adapters, the admin in a browser (the button's absence rests on Payload's own setting).
+
+## 2026-11-27: updates stay inside reads
+
+- Promise checked: nobody gets back, or changes, a grant they can't read, over any write path that returns a record, and the host's read rule counts as well as `canRead`. Fail closed when the read rule throws or answers `false`.
+- Added: one helper runs every write path (REST PATCH by id with five bodies, REST PATCH by `where`, REST duplicate, Local API with `overrideAccess: false`, GraphQL `updatePositionGrant`) and checks each refuses, returns no grant field, and leaves the row and history byte-identical. It runs with no `canRead`, a `canRead` where, a throwing and a `false` `canRead`, a host-wrapped read rule, and for a holder against someone else's pending grant. Positive cases: a revoker inside their read limits, a holder accepting and declining their own pending grant, a granter who reads everything (118 tests). Checked by reverting the fix: both new instance tests fail.
+- Changed: the shared test site now has a `canRead` that lets the revoke-only account read every grant, so the older revoke-only tests keep testing what they were written for. The default read rule is covered by its own instance.
+- Skipped: versions, drafts and restore (the plugin doesn't enable versions), SQL adapters, the admin in a browser.
+
 ## 2026-11-24: ninth review fixes
 
 - Promises checked: with transactions off, a refusal that comes after the field checks leaves the row and the response byte-identical; only a duplicate on `liveKey` (E11000, ValidationError or WriteConflict 112) reads as "already holds", and every other database error passes through; a host where resolves against the users collection's field list, so fields in rows, groups, tabs and arrays match and unknown or too-deep paths give no rows; the lock is taken after the veto and after every host before hook.

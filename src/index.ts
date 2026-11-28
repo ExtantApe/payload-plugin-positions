@@ -1,6 +1,6 @@
 import type { Config, Payload, Plugin } from 'payload'
 
-import { claimLast, mapDuplicateGrant, positionCollections } from './collection.js'
+import { claimLast, keepNoCopy, mapDuplicateGrant, positionCollections } from './collection.js'
 import type { PositionsOptions } from './types.js'
 
 export { expireGrants } from './expire.js'
@@ -49,6 +49,7 @@ export const positions =
         await config.onInit?.(payload)
         mapDuplicateGrant(payload)
         claimLast(payload as never)
+        keepNoCopy(payload as never)
         await checkTransactions(payload, options.allowWithoutTransactions)
       },
     }
