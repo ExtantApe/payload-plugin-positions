@@ -33,6 +33,18 @@ The scope agreed with Captive Origins:
 - **A host `where` from `canRead` may dot into the accounts collection** (`holder.email`, or a field inside a row, group or array). Paths are read from the accounts collection's own field list. A path that names no field gives no rows, not an error.
 - **Needs database transactions.** The history row is written in the same transaction as the change, so if it fails the change is undone. Without transactions (a standalone Mongo, or `transactionOptions: false`) the plugin refuses every change. Set `allowWithoutTransactions: true` only if you accept a grant that can be saved without its history row.
 
+## On its own, and with others
+
+**On its own:** Positions needs only Payload and a database with transactions. Position types, scope kinds, who may grant and the veto all come from your config. It doesn't depend on any other plugin.
+
+**Needs:** Payload `^3.80.0` as a peer dependency. No other EXTANT APE plugin is required.
+
+**Works with:**
+- **Organizations:** a scope is a kind and an id, so `organization` can be a scope kind whose ids are that plugin's organizations. Your site makes the connection.
+- **Audit Trail:** the after hooks can call Audit Trail's `recordEvent`. That's your own code, and neither plugin imports the other.
+
+**Color Theory:** none needed. It has no screens of its own, and its collections use Payload's standard admin, which takes Color Theory's admin colors when its `applyToAdmin` option is on.
+
 ## Install or build
 
 Releases go to npm as `@extantape/payload-plugin-positions`.
