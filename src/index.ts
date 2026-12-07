@@ -3,8 +3,9 @@ import type { Config, Payload, Plugin } from 'payload'
 import { claimLast, keepNoCopy, mapDuplicateGrant, positionCollections } from './collection.js'
 import type { PositionsOptions } from './types.js'
 
+export { answerGrants, type AnsweredGrants, type GrantAnswers } from './answer.js'
 export { expireGrants } from './expire.js'
-export { hasPosition, inForce, positionsOf, type HeldPosition, type HelperOptions } from './helpers.js'
+export { hasPosition, inForce, MAX_ANSWERS, pendingOf, positionsOf, type HeldPosition, type HelperOptions } from './helpers.js'
 export * from './types.js'
 
 /**

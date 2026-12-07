@@ -2,6 +2,12 @@
 
 Kept by this repo's owning session, per `~/Code/CLAUDE.md`, "Test self-audits". Newest first.
 
+## 2026-12-07: answering several grants at once
+
+- Promises checked: only the holder's own pending grants are listed and answered; no user never means server code; one veto or failure undoes everything, the caller's writes included; a decline gives nothing; a revoke that gets there first stands; input is bounded; no transaction means no batch.
+- Added: fifteen tests (146 in all). Checked by removing the ownership check, the user check, the transaction, the lost-transaction guard and the rollback, one at a time: each removal fails at least one test.
+- Skipped: SQL adapters, a multi-process run, a commit that itself fails (the adapter's own behaviour).
+
 ## 2026-11-27: grants can't be duplicated
 
 - Promise checked: no duplicate of a grant is ever made, by a person or server code, over any path. A refusal writes nothing, looks nothing up and answers the same for any id. Ordinary creates work, and create access sees their data.

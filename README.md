@@ -2,7 +2,7 @@
 
 Positions for Payload: scoped, dated grants people hold on a site, an organization or a project, with host-defined types, grant rules and an audit trail.
 
-**Status:** early, 0.x. 0.2.2 is the latest release. Releases go to npm as `@extantape/payload-plugin-positions`. The 131 tests run against a real Payload with an in-memory MongoDB. It hasn't been tried in a real app, and the admin screens haven't been looked at in a browser.
+**Status:** early, 0.x. 0.2.2 is the latest release. Releases go to npm as `@extantape/payload-plugin-positions`. The 146 tests run against a real Payload with an in-memory MongoDB. It hasn't been tried in a real app, and the admin screens haven't been looked at in a browser.
 
 ## Agreed scope
 
@@ -28,6 +28,7 @@ The scope agreed with Captive Origins:
 - **Host veto.** `refuseGrant` is required: pass a function, or exactly `false` for no veto (`null`, `0`, `''` and anything else is refused at setup). It runs when the holder accepts, never when someone grants, resumes or extends, so a granter can't use it to learn that someone is, say, a minor. It sees the grant as it stands, with `endsAt` as `null` for no end, and `action` is always `grant`. A holder who is vetoed gets the standard Forbidden answer and the grant stays pending. The granter sees the same `pending` grant whether the holder has not answered or was refused, and no audit event or history row is written for a refused accept. Server code with no signed-in user sees the host's reason, so it can log it. A granter can still see that a grant stays pending for a long time. **Don't relay the veto's reason to the granter, and never accept on the holder's behalf** (for example from a granter's session, or with a service account that acts for them). Either one gives the granter back the answer the plugin keeps from them. **Changed in 0.2.0:** before, the veto ran when the grant was made and its refusal told the granter who was barred.
 - **Audit hooks** before and after grant, accept, revoke, expiry, pause, resume and end-date change. A failing `before` hook stops the change. A failing `after` hook is logged.
 - **Helpers** that respect start and end dates: `hasPosition` and `positionsOf`.
+- **Answering several grants at once** with `pendingOf` and `answerGrants` (see below).
 - One live grant per holder, position and scope, enforced by a unique index on a `liveKey` field, so two requests at once can't both get in. **The index has to exist.** On Mongo, set `ensureIndexes: true` on `mongooseAdapter` (it is off by default). On SQL adapters, run a migration that adds a unique index on `position_grants.live_key`.
 - **The plugin wraps the adapter's `db.create` for the grants collection.** Two identical grants at once both pass the check for a live one, and the unique `liveKey` index stops the second. Payload's `afterError` hook never sees the Local API, and a check beforehand can't close the race, so the wrapper turns exactly three errors into the same 403 the check gives: a duplicate key on `liveKey`, a validation error on `liveKey`, and a write conflict (code 112). Any other error, including a duplicate on another index, passes through unchanged. It is tested on Mongo only. SQL adapters are untested, so check how yours reports a unique violation before relying on it.
 - **A host `where` from `canRead` may dot into the accounts collection** (`holder.email`, or a field inside a row, group or array). Paths are read from the accounts collection's own field list. A path that names no field gives no rows, not an error.
@@ -86,6 +87,32 @@ await expireGrants(payload) // run from a job: marks ended grants expired and ru
 Pass `req.user` or a user id. A user document is only accepted when its `collection` is the plugin's users collection, so an id from another collection can't match. `hasPosition` answers for exactly the scope you give. Leave the scope out to ask about an unscoped position. No user, a paused, revoked or expired grant, a date outside the window, or an error reading grants all give `false`. `positionsOf` throws if grants can't be read. Pass `{ at }` to check another moment and `{ req }` to stay in a transaction.
 
 By default staff who pass `canGrant` read every grant and everyone else reads their own. `canRevoke` and `canRead` can change who revokes and who reads. A person can only change a grant they can also read: `canRevoke` and the read rule (`canRead`, or the host's own `read` access on the collection) must both allow it.
+
+## Answering several grants at once
+
+```ts
+import { answerGrants, pendingOf } from '@extantape/payload-plugin-positions'
+
+await pendingOf(payload, req.user) // [{ id, position, scope, startsAt, endsAt }]
+await answerGrants(payload, req.user, { accept: [first, second], decline: [third] }, { req })
+// { accepted: [first, second], declined: [third] }
+```
+
+`pendingOf` lists the grants waiting for that person, oldest first. A grant past its end date is left out. It takes the same users as `positionsOf` and gives an empty list for none. Like the other helpers it reads past access rules, so pass the person who is asking. `req` and `at` work as they do there.
+
+`answerGrants` accepts and declines in one database transaction. Each answer is the same update a single accept or decline makes, as that user and with access rules on, so the veto, audit hooks and history work as usual. Declining sets the grant to `revoked` and gives nothing.
+
+- **All or nothing.** One veto or failure undoes every answer and throws what a single accept would throw. A vetoed holder gets the standard Forbidden.
+- **Only your own pending grants.** Another person's id, an unknown one and one already answered or revoked all get Forbidden, even from someone who may revoke it.
+- **A real user is required.** `user` is the signed-in user, with its `collection`. A bare id or no user is refused, and so is a `req` signed in as someone else. This never runs as server code. Never call it for someone who didn't ask.
+- **Bounds.** At most `MAX_ANSWERS` (100) ids in a call, and `pendingOf` lists at most that many; answer them and ask again. An id in both lists is refused. Empty lists do nothing.
+- **Transactions.** It needs one, even with `allowWithoutTransactions`.
+
+**Joining your own transaction.** Pass a `req` that already has one (Payload's `initTransaction`) and `answerGrants` writes inside it without committing, so you can save the answers together with your own changes, such as accepting an invitation. You commit. If `answerGrants` throws for any reason, it has already rolled your transaction back, your own writes included. Let the error through and write nothing more with that `req`, or the later writes are saved on their own.
+
+**Audit hooks run before the commit.** An `after` hook for one grant has already run when a later grant fails and the whole answer is undone. Writes it made with `e.req` are undone too. Anything it sent outside the database, such as an email, is not.
+
+**A revoke at the same moment.** A revoke that reaches a grant first stands, and the whole answer is refused. If the answer reached it first, the revoke gets "This grant was just changed. Check it and try again." and has to be run again. With several grants, each one is held until the whole answer commits.
 
 ## Limits
 

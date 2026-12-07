@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- **A holder can see and answer several pending grants at once.** New `pendingOf(payload, user, { req, at })` lists a person's pending grants that can still be accepted. New `answerGrants(payload, user, { accept, decline }, { req })` accepts and declines them in one transaction, using the same update as a single accept or decline, so the veto, audit hooks and history are unchanged. One refusal undoes them all. It can join the caller's transaction, and rolls that back when it refuses. At most 100 ids a call (`MAX_ANSWERS`). It needs a transaction even with `allowWithoutTransactions`. No upgrade steps.
+
+Tested: the full suite against a real Payload with an in-memory MongoDB (146 tests), the typecheck and the build. Fifteen new tests cover another person's grant, a missing user, vetoes and failures part way, joining and rolling back a caller's transaction, a revoke before and during an answer, and the input bounds. Not tested: SQL adapters, more than one server process, a host app.
+
 ## 0.2.2 (2026-11-28)
 
 **Upgrade change: grants can’t be duplicated.** Every duplicate is now refused, for everyone, server code with `overrideAccess` included. To give someone a position, make a new grant.
