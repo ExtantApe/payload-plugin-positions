@@ -2676,6 +2676,30 @@ describe('answering several grants at once', () => {
     expect(sent).toEqual([])
   })
 
+  it('keeps no history row when a host hook loses the transaction before the row is written', async () => {
+    const [a, b] = await two()
+    const was = await rows()
+    const sent = outbox()
+    const hooks = (payload.collections as unknown as Record<string, { config: { hooks: { beforeChange: unknown[] } } }>)['position-grant-history']!.config.hooks
+    const kept = hooks.beforeChange
+    hooks.beforeChange = [
+      ...kept,
+      async ({ data, req }: { data: unknown; req: Req }) => {
+        await swallow(req)
+        return data
+      },
+    ]
+    try {
+      expect(await thrown(accept(a, alice))).toEqual(LOST)
+      expect(await thrown(answerAs(alice, { decline: [b] }))).toEqual(LOST)
+    } finally {
+      hooks.beforeChange = kept
+    }
+    expect(await rows()).toBe(was)
+    expect([await status0(a), await status0(b)]).toEqual(['pending', 'pending'])
+    expect(sent).toEqual([])
+  })
+
   it('sees a transaction rolled back through a copy of the request', async () => {
     const [a, b] = await two()
     const was = await rows()

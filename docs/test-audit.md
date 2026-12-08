@@ -2,6 +2,12 @@
 
 Kept by this repo's owning session, per `~/Code/CLAUDE.md`, "Test self-audits". Newest first.
 
+## 2026-12-08: a history row after a lost transaction
+
+- Promises checked: no history row is kept for a change whose transaction was lost.
+- Added: one test (168 in all) where a host hook on the history loses the transaction before the row is written, for a single accept and a batch decline. Without the fix it leaves an `accept` and a `revoke` row beside pending grants.
+- Skipped: the same with start-up skipped, where the README lists it as a limit.
+
 ## 2026-12-07: shared requests, allow options and the sweep
 
 - Promises checked: no grant is saved without its history row when changes share a request; an option that loosens a rule is on only for exactly `true`; the sweep reports no expiry that was rolled back.

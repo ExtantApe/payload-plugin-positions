@@ -724,8 +724,9 @@ export function claimLast(payload: { collections?: Record<string, unknown> }): v
 }
 
 /**
- * Stops a grant being written once its transaction is gone, where it would be saved on its own with no history row.
- * Payload runs field hooks after every collection `beforeChange` hook, so the adapter is the only place left to check.
+ * Stops a grant or a history row being written once the change's transaction is gone, where it would be saved on its
+ * own: a grant with no history row, or a history row for a change that was rolled back. Payload runs field hooks after
+ * every collection `beforeChange` hook, so the adapter is the only place left to check.
  */
 export function guardWrites(payload: { db: object }): void {
   type Write = (args: { collection?: string; req?: PayloadRequest }) => Promise<unknown>
@@ -735,7 +736,7 @@ export function guardWrites(payload: { db: object }): void {
   for (const name of ['create', 'updateOne'] as const) {
     const write = db[name].bind(db)
     db[name] = async (args) => {
-      if (args?.collection === GRANTS && args.req) await sameTransaction(args.req)
+      if ((args?.collection === GRANTS || args?.collection === HISTORY) && args.req) await sameTransaction(args.req)
       return write(args)
     }
   }
