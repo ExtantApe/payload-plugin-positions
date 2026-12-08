@@ -2,7 +2,7 @@
 
 Positions for Payload: scoped, dated grants people hold on a site, an organization or a project, with host-defined types, grant rules and an audit trail.
 
-**Status:** early, 0.x. 0.2.2 is the latest release. Releases go to npm as `@extantape/payload-plugin-positions`. The 167 tests run against a real Payload with an in-memory MongoDB. It hasn't been tried in a real app, and the admin screens haven't been looked at in a browser.
+**Status:** early, 0.x. 0.2.2 is the latest release. Releases go to npm as `@extantape/payload-plugin-positions`. The 207 tests run against a real Payload with an in-memory MongoDB. It hasn't been tried in a real app, and the admin screens haven't been looked at in a browser.
 
 ## Agreed scope
 
@@ -29,6 +29,7 @@ The scope agreed with Captive Origins:
 - **Audit hooks** before and after grant, accept, revoke, expiry, pause, resume and end-date change. A failing `before` hook stops the change. A failing `after` hook is logged. If it failed on a database call made with `e.req` inside the change's transaction, that transaction is gone, so the change is undone and the call fails (see Lost transactions).
 - **Helpers** that respect start and end dates: `hasPosition` and `positionsOf`.
 - **Answering several grants at once** with `pendingOf` and `answerGrants` (see below).
+- **Invites by code or email, and contact addresses** (see below).
 - One live grant per holder, position and scope, enforced by a unique index on a `liveKey` field, so two requests at once can't both get in. **The index has to exist.** On Mongo, set `ensureIndexes: true` on `mongooseAdapter` (it is off by default). On SQL adapters, run a migration that adds a unique index on `position_grants.live_key`.
 - **The plugin wraps the adapter's `db.create` for the grants collection.** Two identical grants at once both pass the check for a live one, and the unique `liveKey` index stops the second. Payload's `afterError` hook never sees the Local API, and a check beforehand can't close the race, so the wrapper turns exactly three errors into the same 403 the check gives: a duplicate key on `liveKey`, a validation error on `liveKey`, and a write conflict (code 112). Any other error, including a duplicate on another index, passes through unchanged. It also wraps `db.create` and `db.updateOne` to stop a grant or a history row being written after its transaction is gone, and wraps `payload.create` and `payload.update` so one request changes one grant at a time (see Lost transactions). The database wrappers are tested on Mongo only. SQL adapters are untested, so check how yours reports a unique violation before relying on it.
 - **A host `where` from `canRead` may dot into the accounts collection** (`holder.email`, or a field inside a row, group or array). Paths are read from the accounts collection's own field list. A path that names no field gives no rows, not an error.
@@ -129,9 +130,72 @@ await answerGrants(payload, req.user, { accept: [first, second], decline: [third
 
 **A revoke at the same moment.** A revoke that reaches a grant first stands, and the whole answer is refused. If the answer reached it first, the revoke gets "This grant was just changed. Check it and try again." and has to be run again. With several grants, each one is held until the whole answer commits.
 
+## Invites and contact addresses
+
+**Status:** new and not released yet. The invite tests run against a real Payload with an in-memory MongoDB. Nobody has tried invites by hand on a real site yet, and no real mail has been sent through them.
+
+An invite offers a position to someone who doesn't hold a grant yet, and may not have an account yet. There are two kinds:
+
+- **A code invite** gives you a code once, to pass on however you like. Whoever claims it with the code gets the position.
+- **An email invite** sends the code to an address through your `sendMail`, and never hands it back to the person who made it. Only someone who has that same address confirmed as their contact address for the position can claim it, so a forwarded link is no use to anyone else.
+
+```ts
+import { addContact, claimInvite, confirmContact, createInvite, notifyHolder, pendingFor, revokeInvite } from '@extantape/payload-plugin-positions'
+
+positions({
+  // ...as above, plus:
+  sendMail: async (mail) => {
+    // mail.kind is 'invite', 'confirmContact' or 'position'. Put mail.code in a link to your own page.
+    await yourMailer.send({ to: mail.to, template: mail.kind, code: mail.code })
+    return true // only an exact true counts as sent
+  },
+})
+
+const { code } = await createInvite({ position: 'editor', scopeKind: 'project', scopeId: 'p-1', req }) // a code invite
+await createInvite({ position: 'editor', scopeKind: 'project', scopeId: 'p-1', email: 'someone@example.com', req }) // an email invite
+await claimInvite({ code, user: req.user, req }) // { grant: id }, made and accepted
+await revokeInvite({ invite: id, req })
+await pendingFor(req.user, { req }) // the signed-in person's own pending grants
+```
+
+**Making one.** `createInvite` needs someone signed in whom `canGrant` allows. `canGrant` is asked with `change: 'invite'` and `holder: null`, since nobody holds it yet. The terms are checked the same way as a grant's. A code is 48 letters, shown in groups of four: 80 random bits to find the invite and 160 to prove it. Only a keyed hash of the code is stored, and an email invite stores a keyed hash of the address, never the address. An invite is open for 30 days.
+
+**Claiming one.** `claimInvite` runs from your own route, after your own checks, and needs a signed-in person (your site makes the account first). It goes in this order:
+
+1. The invite is open and not past its date.
+2. It has tries left. A wrong code spends one, and **five wrong codes end the invite**. Make a new one then.
+3. The person is the one it was meant for: anyone, for a code invite, and someone with the address confirmed, for an email invite.
+4. Your `refuseGrant` veto, before anything is written or any hook runs.
+5. The grant is made in the inviter's name, with `canGrant` asked again now that the holder is known, and the person accepts it. Both go in one transaction, with a history row each. The inviter can't claim their own invite unless `allowSelfGrant` is on.
+
+**Every refusal is the same.** A wrong code, an unknown one, a used, revoked or expired invite, the wrong person and a vetoed person all get the same 403 Forbidden with the same body. A vetoed person, a minor for example, is never told why, and nothing is written for them: the invite stays open with all its tries. Unknown and wrong codes get the same hashing work, and every refusal takes at least `refusalFloorMs` (250 by default), so the time it takes doesn't tell them apart either. The claim runs on a request of its own, so it never joins your transaction or leaves anything in your `req.context`.
+
+**Pending grants.** `pendingFor(user, { req })` lists the signed-in person's own pending grants, so they can accept from a list as well as from a code. `user` must be the person signed in on `req`; anyone else, a bare id or nobody is refused. It shows nothing about any veto.
+
+**Revoking one.** `revokeInvite` goes through `canRevoke`, asked with `change: 'revokeInvite'` and the invite's id. Only an open invite can be revoked.
+
+**Contact addresses.** Each person can keep one contact address per position type, for mail about that position. `addContact` saves it and sends a confirmation link through `sendMail`. `confirmContact` takes the token from that link, only from the person who added it, signed in. A token lasts 7 days and five wrong tries end it. `removeContact` takes the address away. Replacing an address unconfirms it until the new one is confirmed. If the mail can't be sent, nothing is saved.
+
+**Position mail.** `notifyHolder({ grant, about, req })`, with `about` one of `offered`, `ending` or `ended`, sends a notice to the holder's confirmed address for that position type. An address that isn't confirmed gets nothing, and neither does a holder your `refuseGrant` veto refuses: the veto runs for every notice, the same way as at a claim, so a stored address of a minor is never mailed an offer. Both give the same answer, 0, so an adult who can see that count can't tell a vetoed holder from an unconfirmed address. Call it from your own code after your change has committed. The plugin never sends mail itself, and it only ever asks `sendMail` for invites, confirmations and these notices. **Never send sign-in or security mail to contact addresses**; those belong to the account's own email.
+
+**Who can see what.** Invites, and the people's contact addresses, can't be created, changed or deleted through Payload, by anyone, server code included. Only the plugin's own helpers write them, each write in a transaction. Invites are read only by people `canReadPrivate` answers exactly `true` for. Contact addresses are read by their owner and by those people. The code and address hashes are never shown to anyone.
+
+**Audit hooks:** `beforeInvite` and `afterInvite`, `beforeClaim` and `afterClaim`, `beforeInviteRevoked` and `afterInviteRevoked`, `beforeContactConfirmed` and `afterContactConfirmed`. They get the invite (never its code or address) or the contact (never its address). A failing `before` hook stops the change. The grant's own hooks and history run for the grant a claim makes. Its `after` hooks run after the claim commits.
+
+Limits:
+
+- **A wrong code from a real invite is one database write slower** than an unknown one. The refusal floor hides that as long as the work takes less than the floor, which on an ordinary server it does by a wide margin.
+- **Someone has to be signed in to spend a try.** A wrong code with nobody signed in is refused without spending one.
+- **An invite past its 30 days still shows `open`** in the admin until someone tries it. It can't be claimed.
+- **Changing Payload's `secret` ends every open invite and confirmation link**, because the hashes are keyed with it.
+- **A claim by someone who already holds the position** gets the same refusal as everything else, and the invite stays open. Your `refuseGrant`, `beforeClaim` and `beforeGrant` can run before that claim is refused, because it is only found when the grant is written.
+- **Without start-up** (see Transactions) none of the invite or contact helpers work: they refuse.
+- `addContact` sends a mail each time it is called. Limit how often your route can call it.
+- Tested on Mongo only.
+
 ## Limits
 
-Invites, codes, contact addresses, a verification step, expiry reminders and syncing a user's role list are not built. Expiry runs when the host calls `expireGrants`; until then the helpers already refuse an ended grant.
+A verification step, expiry reminders sent on a schedule and syncing a user's role list are not built. Expiry runs when the host calls `expireGrants`; until then the helpers already refuse an ended grant.
 
 ## License
 
