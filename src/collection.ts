@@ -101,6 +101,9 @@ const ms = (v: unknown): number | null => (none(v) ? null : v instanceof Date ? 
 const dateOk = (v: unknown) => none(v) || !Number.isNaN(ms(v))
 const same = (a: unknown, b: unknown) => a !== null && a !== undefined && b !== null && b !== undefined && String(a) === String(b)
 
+/** The refusal for a change that needs a transaction and has none. Its data is exactly `{ refusal: 'transactions-required' }`. */
+export const transactionsRequired = () => new APIError('This can’t be done right now.', 403, { refusal: 'transactions-required' }, true)
+
 /** The error for a change whose transaction went away: a database call failed and the code around it carried on. */
 const lost = () => refuse('The database transaction was lost during this change. Check the grant, then try again.')
 /** The transaction each request was in when its latest grant change began. */
@@ -187,7 +190,13 @@ function eventsOf(prev: Shape, next: Shape): AuditName[] {
 const hookName = (phase: 'before' | 'after', event: AuditName) =>
   `${phase}${event === 'endDate' ? 'EndDateChange' : event[0]!.toUpperCase() + event.slice(1)}` as keyof NonNullable<PositionsOptions['audit']>
 
-export function positionCollections(opts: Required<Pick<PositionsOptions, 'users' | 'positionTypes' | 'scopeKinds'>> & PositionsOptions): CollectionConfig[] {
+/** The plugin's own grant rules, shared with `grantFromInvite` so both answer the same way. */
+export type PositionRules = {
+  canGrant: (req: PayloadRequest, extra?: Partial<AccessArgs>) => boolean | Promise<boolean>
+  vetoed: (req: PayloadRequest, grant: PositionGrant, action: 'grant') => Promise<void>
+}
+
+export function positionParts(opts: Required<Pick<PositionsOptions, 'users' | 'positionTypes' | 'scopeKinds'>> & PositionsOptions): { collections: CollectionConfig[]; rules: PositionRules } {
   const { users, positionTypes, scopeKinds } = opts
   const signedIn = (req: PayloadRequest) => {
     const user = req.user as ({ id: string | number; collection?: string } & Record<string, unknown>) | null
@@ -257,7 +266,7 @@ export function positionCollections(opts: Required<Pick<PositionsOptions, 'users
     const id = await req.transactionID
     if (id || opts.allowWithoutTransactions === true) return id
     req.payload.logger.error('positions: refusing a change because the database has transactions off. Turn them on, or set allowWithoutTransactions.')
-    throw new APIError('This can’t be done right now.', 403, { refusal: 'transactions-required' }, true)
+    throw transactionsRequired()
   }
 
   /** Who may read grants: the host's `canRead`, or by default anyone `canGrant` allows reads all and everyone else their own. */
@@ -705,7 +714,7 @@ export function positionCollections(opts: Required<Pick<PositionsOptions, 'users
     },
   }
 
-  return [grants, history]
+  return { collections: [grants, history], rules: { canGrant, vetoed } }
 }
 
 /**

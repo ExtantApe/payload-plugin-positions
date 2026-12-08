@@ -2,6 +2,13 @@
 
 Kept by this repo's owning session, per `~/Code/CLAUDE.md`, "Test self-audits". Newest first.
 
+## 2026-12-08: invites cut, grantFromInvite added
+
+- Removed: `test/invites.test.ts` (39 tests) with the invite code it covered, by owner ruling that invites live in the Invitations plugin. Its requirements are handed to Invitations in `docs/k931-requirements.md`. The plugin test again expects exactly the two collections.
+- Promises checked for `grantFromInvite`: the grant is made in the inviter's name and accepted for the holder with history rows; the inviter comes from the argument and never from `req.user`, and its account is read again; `canGrant` is asked again and only an exact `true` passes; no self-grant; the `refuseGrant` veto runs for the holder before anything is written or any hook runs, with a throw or any answer but `null` or nothing refused; every refusal is the same Forbidden; an existing holder gets the grant path's refusal and nothing is kept; a failure part way keeps nothing; no transaction gives the marker before any check, unless `allowWithoutTransactions`; start-up skipped refuses.
+- Added: `test/grant-from-invite.test.ts`, 13 tests (181 in all), committed failing before the code. Checked by mutation, one at a time: removing the `canGrant` check, the self-grant check, the veto or the transaction check, or reading the inviter from `req.user`, each fails at least one test. The `canGrant` check is also made by the grant's own create access, so removing it only fails the test that a refused inviter runs no veto and no hook.
+- Skipped: a run against the real Invitations plugin (not a dependency here; the README says so); SQL adapters.
+
 ## 2026-12-08: a history row after a lost transaction
 
 - Promises checked: no history row is kept for a change whose transaction was lost.
