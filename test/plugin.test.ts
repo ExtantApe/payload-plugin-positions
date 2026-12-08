@@ -1134,12 +1134,12 @@ describe('third review fixes', () => {
 })
 
 describe('plugin', () => {
-  it('leaves a config alone when turned off, and adds its collections otherwise', () => {
+  it('leaves a config alone when turned off, and adds one collection otherwise', () => {
     const config = { collections: [], secret: 'made-up' } as never
     const off = positions({ enabled: false, positionTypes: [], scopeKinds: [], refuseGrant: false })
     expect(off(config)).toBe(config)
     const on = positions({ positionTypes: [], scopeKinds: [], refuseGrant: false })(config) as { collections: { slug: string }[] }
-    expect(on.collections.map((c) => c.slug)).toEqual(['position-grants', 'position-grant-history', 'position-invites', 'position-contacts'])
+    expect(on.collections.map((c) => c.slug)).toEqual(['position-grants', 'position-grant-history'])
     expect(() => positions({ positionTypes: [], scopeKinds: [] } as never)(config)).toThrow(/refuseGrant must be/)
   })
 

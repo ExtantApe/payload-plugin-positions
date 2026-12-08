@@ -1,26 +1,10 @@
 import type { Config, Payload, Plugin } from 'payload'
 
-import { claimLast, guardWrites, keepNoCopy, mapDuplicateGrant, oneAtATime, positionParts } from './collection.js'
-import { checkInviteOptions, inviteCollections, registerInvites } from './invites.js'
+import { claimLast, guardWrites, keepNoCopy, mapDuplicateGrant, oneAtATime, positionCollections } from './collection.js'
 import type { PositionsOptions } from './types.js'
 
 export { answerGrants, type AnsweredGrants, type GrantAnswers } from './answer.js'
 export { expireGrants } from './expire.js'
-export {
-  addContact,
-  claimInvite,
-  confirmContact,
-  CONFIRM_DAYS,
-  createInvite,
-  INVITE_DAYS,
-  INVITE_TRIES,
-  notifyHolder,
-  pendingFor,
-  removeContact,
-  revokeInvite,
-  type CreatedInvite,
-  type CreateInviteArgs,
-} from './invites.js'
 export { hasPosition, inForce, MAX_ANSWERS, pendingOf, positionsOf, type HeldPosition, type HelperOptions } from './helpers.js'
 export * from './types.js'
 
@@ -62,12 +46,10 @@ export const positions =
       const value: unknown = options[name]
       if (value !== undefined && value !== true && value !== false) throw new Error(`positions: ${name} must be exactly true or false, or left out.`)
     }
-    checkInviteOptions(options)
-    const full = { ...options, users, positionTypes: options.positionTypes ?? [], scopeKinds: options.scopeKinds ?? [] }
-    const { collections: added, rules } = positionParts(full)
+    const added = positionCollections({ ...options, users, positionTypes: options.positionTypes ?? [], scopeKinds: options.scopeKinds ?? [] })
     return {
       ...config,
-      collections: [...(config.collections ?? []), ...added, ...inviteCollections(full, rules)],
+      collections: [...(config.collections ?? []), ...added],
       custom: { ...config.custom, positionsUsers: users },
       onInit: async (payload) => {
         await config.onInit?.(payload)
@@ -76,7 +58,6 @@ export const positions =
         oneAtATime(payload)
         claimLast(payload as never)
         keepNoCopy(payload as never)
-        registerInvites(payload, { opts: full, rules, users })
         await checkTransactions(payload, options.allowWithoutTransactions)
       },
     }
