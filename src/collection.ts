@@ -187,7 +187,22 @@ function eventsOf(prev: Shape, next: Shape): AuditName[] {
 const hookName = (phase: 'before' | 'after', event: AuditName) =>
   `${phase}${event === 'endDate' ? 'EndDateChange' : event[0]!.toUpperCase() + event.slice(1)}` as keyof NonNullable<PositionsOptions['audit']>
 
+/** The plugin's own rules, shared with the invite helpers so both answer the same way. */
+export type PositionRules = {
+  signedIn: (req: PayloadRequest) => ({ id: string | number; collection?: string } & Record<string, unknown>) | null
+  canGrant: (req: PayloadRequest, extra?: Partial<AccessArgs>) => boolean | Promise<boolean>
+  canRevoke: (req: PayloadRequest, extra?: Partial<AccessArgs>) => boolean | Promise<boolean>
+  readPrivate: (req: PayloadRequest, grant?: PositionGrant) => Promise<boolean | Where>
+  actor: (req: PayloadRequest) => { collection: string; id: string | number } | null
+  vetoed: (req: PayloadRequest, grant: PositionGrant, action: 'grant') => Promise<void>
+  checkTerms: (data: Record<string, unknown>, now: number) => void
+}
+
 export function positionCollections(opts: Required<Pick<PositionsOptions, 'users' | 'positionTypes' | 'scopeKinds'>> & PositionsOptions): CollectionConfig[] {
+  return positionParts(opts).collections
+}
+
+export function positionParts(opts: Required<Pick<PositionsOptions, 'users' | 'positionTypes' | 'scopeKinds'>> & PositionsOptions): { collections: CollectionConfig[]; rules: PositionRules } {
   const { users, positionTypes, scopeKinds } = opts
   const signedIn = (req: PayloadRequest) => {
     const user = req.user as ({ id: string | number; collection?: string } & Record<string, unknown>) | null
@@ -298,7 +313,7 @@ export function positionCollections(opts: Required<Pick<PositionsOptions, 'users
   }
 
   const run = async (name: keyof NonNullable<PositionsOptions['audit']>, event: AuditEvent, mustPass: boolean): Promise<void> => {
-    const hook: AuditHook | undefined = opts.audit?.[name]
+    const hook = opts.audit?.[name] as AuditHook | undefined
     if (!hook) return
     // `mustPass` marks a `before` hook. An `after` hook of a batch waits until the whole batch has gone through.
     const batch = mustPass ? undefined : held.getStore()
@@ -343,6 +358,32 @@ export function positionCollections(opts: Required<Pick<PositionsOptions, 'users
     if (opts.allowSelfGrant === true) return
     const me = signedIn(req)
     if (me && same(me.id, idOf(holder))) throw refuse('You can’t do that for your own account.')
+  }
+
+  /**
+   * Checks what a new grant or an invite would give: a known position, the scope it needs (or none), and real dates
+   * with the end still ahead. Fills in the scope fields as they are stored. Throws the refusal for the first problem.
+   */
+  function checkTerms(data: Record<string, unknown>, now: number): void {
+    const type = positionTypes.find((t) => t.value === data.position)
+    if (!type) throw refuse('Unknown position.')
+    if (type.unscoped) {
+      if (data.scopeKind || data.scopeId) throw refuse('This position has no scope.')
+      data.scopeKind = null
+      data.scopeId = null
+    } else {
+      const kind = data.scopeKind
+      if (typeof kind !== 'string' || !data.scopeId || !scopeKinds.some((k) => k.value === kind)) throw refuse('This position needs a scope: pick a kind and an id.')
+      if (type.scopeKinds && !type.scopeKinds.includes(kind)) throw refuse('This position can’t be scoped to that kind.')
+      if (typeof data.scopeId !== 'string' && typeof data.scopeId !== 'number') throw refuse('This position needs a scope: pick a kind and an id.')
+      data.scopeId = String(data.scopeId)
+      if ((data.scopeId as string).length > 200) throw refuse('That scope id is too long.')
+    }
+    if (!dateOk(data.startsAt) || !dateOk(data.endsAt)) throw refuse('Those dates aren’t valid.')
+    const s = ms(data.startsAt)
+    const e = ms(data.endsAt)
+    if (e !== null && e <= now) throw refuse('The end date has already passed.')
+    if (s !== null && e !== null && e <= s) throw refuse('The end date must come after the start date.')
   }
 
   const snapshot = (g: PositionGrant) => ({
@@ -504,26 +545,11 @@ export function positionCollections(opts: Required<Pick<PositionsOptions, 'users
           // it would skip the grant check on a resume and let a paused or active grant be lifted by the holder accepting.
           if (operation === 'update' && data.status === 'pending' && originalDoc?.status !== 'pending') throw refuse(PENDING)
           if (operation === 'create') {
-            const type = positionTypes.find((t) => t.value === data.position)
-            if (!type) throw refuse('Unknown position.')
+            if (!positionTypes.some((t) => t.value === data.position)) throw refuse('Unknown position.')
             const holder = idOf(data.holder)
             if (holder === null) throw refuse('A grant needs a holder.')
             noSelf(req, holder)
-            if (type.unscoped) {
-              if (data.scopeKind || data.scopeId) throw refuse('This position has no scope.')
-              data.scopeKind = null
-              data.scopeId = null
-            } else {
-              if (!data.scopeKind || !data.scopeId || !scopeKinds.some((k) => k.value === data.scopeKind))
-                throw refuse('This position needs a scope: pick a kind and an id.')
-              if (type.scopeKinds && !type.scopeKinds.includes(data.scopeKind)) throw refuse('This position can’t be scoped to that kind.')
-              data.scopeId = String(data.scopeId)
-            }
-            if (!dateOk(data.startsAt) || !dateOk(data.endsAt)) throw refuse('Those dates aren’t valid.')
-            const s = ms(data.startsAt)
-            const e = ms(data.endsAt)
-            if (e !== null && e <= now) throw refuse('The end date has already passed.')
-            if (s !== null && e !== null && e <= s) throw refuse('The end date must come after the start date.')
+            checkTerms(data, now)
             // Every grant starts pending, for everyone. The host veto runs when the holder accepts.
             data.status = 'pending'
             data.revokedAt = null
@@ -705,7 +731,7 @@ export function positionCollections(opts: Required<Pick<PositionsOptions, 'users
     },
   }
 
-  return [grants, history]
+  return { collections: [grants, history], rules: { signedIn, canGrant, canRevoke, readPrivate, actor, vetoed, checkTerms } }
 }
 
 /**

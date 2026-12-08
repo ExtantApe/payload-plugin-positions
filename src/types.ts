@@ -2,6 +2,8 @@ import type { Payload, PayloadRequest, Where } from 'payload'
 
 export const GRANTS = 'position-grants'
 export const HISTORY = 'position-grant-history'
+export const INVITES = 'position-invites'
+export const CONTACTS = 'position-contacts'
 
 export type PositionStatus = 'pending' | 'active' | 'paused' | 'revoked' | 'expired'
 
@@ -44,8 +46,12 @@ export type AccessArgs = {
   id?: string | number
   /** The grant as it is now, when the question is about changing one. Set for `resume` and `extend`. */
   grant?: PositionGrant
-  /** What is being asked: a new `grant`, a paused grant switched back on (`resume`), or an end date moved later or removed (`extend`). */
-  change?: 'grant' | 'resume' | 'extend'
+  /**
+   * What is being asked: a new `grant`, a paused grant switched back on (`resume`), an end date moved later or removed
+   * (`extend`), a new invite (`invite`, with `holder: null` because nobody holds it yet) or ending an open invite
+   * (`revokeInvite`, with `id` the invite's id).
+   */
+  change?: 'grant' | 'resume' | 'extend' | 'invite' | 'revokeInvite'
 }
 
 export type RefuseArgs = {
@@ -71,6 +77,63 @@ export type AuditEvent = {
 }
 
 export type AuditHook = (event: AuditEvent) => void | Promise<void>
+
+/** The invite and contact events. They have their own hooks and no history rows: the invite and contact rows are the record. */
+export type InviteAuditName = 'invite' | 'claim' | 'inviteRevoked' | 'contactConfirmed'
+
+/** An invite as hooks and helpers see it. Never the code, its hash or the email address. */
+export type InviteView = {
+  id: string | number
+  kind: 'code' | 'email'
+  position: string
+  scopeKind: string | null
+  scopeId: string | null
+  startsAt: string | null
+  endsAt: string | null
+  expiresAt: string
+  status: 'open' | 'claimed' | 'revoked' | 'expired'
+  createdBy: string | number | null
+  /** Set once the invite is claimed: who claimed it and the grant it made. */
+  claimedBy?: string | number | null
+  grant?: string | number | null
+}
+
+export type InviteAuditEvent = {
+  event: InviteAuditName
+  phase: 'before' | 'after'
+  /** The invite, for `invite`, `claim` and `inviteRevoked`. */
+  invite?: InviteView
+  /** For `claim`: the grant made for the person who claimed it, once it exists (the `after` event). */
+  grant?: string | number
+  /** For `contactConfirmed`: the contact's id, holder and position. Never the address. */
+  contact?: { id: string | number; holder: string | number; position: string }
+  by: { collection: string; id: string | number } | null
+  req: PayloadRequest
+}
+
+export type InviteAuditHook = (event: InviteAuditEvent) => void | Promise<void>
+
+/**
+ * A message the plugin asks the host to send. The plugin never sends mail itself. `invite` goes to the address an
+ * invite was made for, `confirmContact` to an address someone added as a contact, and `position` only to a confirmed
+ * contact address. Sign-in and security mail never comes through here.
+ */
+export type PositionMail = {
+  to: string
+  kind: 'invite' | 'confirmContact' | 'position'
+  /** The invite code or the confirmation token, for `invite` and `confirmContact`. Put it in a link; never log it. */
+  code?: string
+  /** For `position`: what the message is about. */
+  about?: 'offered' | 'ending' | 'ended'
+  /** For `position`: the grant's id. */
+  grant?: string | number
+  position: string
+  scopeKind?: string | null
+  scopeId?: string | null
+  /** For `invite` and `confirmContact`: when the code stops working. */
+  expiresAt?: string
+  req: PayloadRequest
+}
 
 export type RefuseFn = (args: RefuseArgs) => string | null | undefined | Promise<string | null | undefined>
 
@@ -133,7 +196,26 @@ export type PositionsOptions = {
     afterResume?: AuditHook
     beforeEndDateChange?: AuditHook
     afterEndDateChange?: AuditHook
+    beforeInvite?: InviteAuditHook
+    afterInvite?: InviteAuditHook
+    beforeClaim?: InviteAuditHook
+    afterClaim?: InviteAuditHook
+    beforeInviteRevoked?: InviteAuditHook
+    afterInviteRevoked?: InviteAuditHook
+    beforeContactConfirmed?: InviteAuditHook
+    afterContactConfirmed?: InviteAuditHook
   }
+  /**
+   * Sends the plugin's mail: email invites, contact confirmations and position notices. Only an exact `true` counts as
+   * sent; a throw or anything else is a failure, and the invite or contact that needed it isn't kept. Without it, email
+   * invites and contact addresses are refused. Never wire sign-in or security mail to the contact addresses.
+   */
+  sendMail?: (mail: PositionMail) => boolean | Promise<boolean>
+  /**
+   * The least time, in milliseconds, a refused claim or contact confirmation takes, so a refusal can't be told apart by
+   * how long it took. Default 250. From 0 to 60000.
+   */
+  refusalFloorMs?: number
   /** Let people grant positions to themselves. Default false: a person can't grant, resume or extend their own. */
   allowSelfGrant?: boolean
   /** The admin group the collection sits in. Default `Accounts`. */

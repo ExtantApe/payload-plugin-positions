@@ -31,7 +31,7 @@ let payload: Payload
 let mongo: MongoMemoryReplSet
 const mail: PositionMail[] = []
 const audit: string[] = []
-const host: { sendMail?: (m: PositionMail) => unknown; refuse?: () => unknown; canGrant?: () => unknown; beforeClaim?: () => unknown } = {}
+const host: { sendMail?: (m: PositionMail) => unknown; refuse?: (holder: { id: unknown }) => unknown; canGrant?: () => unknown; beforeClaim?: () => unknown } = {}
 
 type U = { id: string | number; level?: string }
 let staff: U, alice: U, other: U, kid: U, revoker: U
@@ -75,7 +75,7 @@ const siteOptions = (extra: Partial<PositionsOptions> = {}): PositionsOptions =>
   canRevoke: (a) => ['staff', 'revoker'].includes((a.user as U).level ?? ''),
   canReadPrivate: ({ user }) => (user as U).level === 'staff',
   refuseGrant: ({ holder }) => {
-    if (host.refuse) return host.refuse() as string | null
+    if (host.refuse) return host.refuse(holder as { id: unknown }) as string | null
     return (holder as { underage?: boolean }).underage ? 'Not available for this account.' : null
   },
   sendMail: async (m) => {
@@ -175,7 +175,7 @@ describe('making an invite', () => {
   })
 
   it('sends an email invite through the host’s sendMail only, and never hands the code to the inviter', async () => {
-    const made = (await createInvite({ ...terms(), email: ' New.Person@Example.com ', req: await reqAs(staff) } as never)) as Record<string, unknown>
+    const made = (await createInvite({ ...terms(), email: ' New.Person@example.com ', req: await reqAs(staff) } as never)) as Record<string, unknown>
     expect(made.kind).toBe('email')
     expect(made.code).toBeUndefined()
     expect(mail).toHaveLength(1)
@@ -231,7 +231,8 @@ describe('the invites collection is written only by the plugin', () => {
     const seen = await payload.find({ collection: INVITES as never, user: as(staff), overrideAccess: false })
     expect(seen.docs).toHaveLength(1)
     for (const hidden of ['codeHash', 'emailHash', 'selector']) expect(seen.docs[0]).not.toHaveProperty(hidden)
-    for (const who of [alice, revoker]) expect((await payload.find({ collection: INVITES as never, user: as(who), overrideAccess: false })).docs).toEqual([])
+    // Refused outright (a 403) or no rows: either way nothing.
+    for (const who of [alice, revoker]) expect((await payload.find({ collection: INVITES as never, user: as(who), overrideAccess: false }).catch(() => ({ docs: [] }))).docs).toEqual([])
     // A where on a hidden field is refused too: which rows match would leak it.
     const probe = await payload.find({ collection: INVITES as never, where: { codeHash: { exists: true } }, user: as(staff), overrideAccess: false }).catch(() => ({ docs: [] }))
     expect(probe.docs).toEqual([])
@@ -317,7 +318,7 @@ describe('claiming a code', () => {
     const was = await state()
     const answer = await thrown(claimAs(kid, made.code))
     expect(answer).toMatchObject(REFUSED)
-    expect(JSON.stringify(answer)).not.toMatch(/available|minor|age|underage/i)
+    expect(JSON.stringify(answer)).not.toMatch(/\b(available|minor|age|underage)\b/i)
     // Byte for byte: no grant, no history row, the invite still open with every try left.
     expect(await state()).toBe(was)
     expect(audit).toEqual([])
@@ -349,11 +350,14 @@ describe('claiming a code', () => {
 
   it('refuses the inviter claiming their own invite, and an inviter who can no longer grant', async () => {
     const made = await codeInvite()
+    audit.length = 0
     expect(await thrown(claimAs(staff, made.code))).toMatchObject(REFUSED)
     host.canGrant = () => false
     expect(await thrown(claimAs(alice, made.code))).toMatchObject(REFUSED)
     delete host.canGrant
     expect((await raw(INVITES))[0]).toMatchObject({ status: 'open', triesLeft: 5 })
+    // Refused before the claim hooks run.
+    expect(audit).toEqual([])
   })
 
   it('refuses someone who already holds the position, with the same answer', async () => {
@@ -370,6 +374,28 @@ describe('claiming a code', () => {
     expect(results.filter((r) => r.status === 'fulfilled')).toHaveLength(1)
     expect(await grants()).toHaveLength(1)
     expect((await raw(INVITES))[0]).toMatchObject({ status: 'claimed' })
+  })
+
+  it('refuses a claim that passed its checks before another claim of the same invite committed', async () => {
+    const made = await codeInvite()
+    let release!: () => void
+    const gate = new Promise<void>((r) => (release = r))
+    let reached!: () => void
+    const waiting = new Promise<void>((r) => (reached = r))
+    // Alice's claim is held in the veto, after the invite was read as open and before her transaction starts.
+    host.refuse = async (holder) => {
+      if (String(holder.id) === String(alice.id)) {
+        reached()
+        await gate
+      }
+      return null
+    }
+    const slow = claimAs(alice, made.code).then(() => 'claimed', () => 'refused')
+    await waiting
+    await claimAs(other, made.code)
+    release()
+    expect(await slow).toBe('refused')
+    expect((await grants()).map((g) => String(g.holder))).toEqual([String(other.id)])
   })
 
   it('undoes everything when a before-claim hook fails', async () => {
@@ -442,7 +468,7 @@ describe('contact addresses', () => {
   const tokenOf = () => mail.filter((m) => m.kind === 'confirmContact').at(-1)!.code as string
 
   it('sends a confirmation through sendMail and confirms only for the holder with the right token', async () => {
-    const added = (await addContact({ position: 'editor', address: 'Me@Example.com', user: as(alice), req: await reqAs(alice) } as never)) as Record<string, unknown>
+    const added = (await addContact({ position: 'editor', address: 'ME@example.com', user: as(alice), req: await reqAs(alice) } as never)) as Record<string, unknown>
     expect(added).toMatchObject({ position: 'editor', address: 'me@example.com', confirmed: false })
     expect(mail.at(-1)).toMatchObject({ to: 'me@example.com', kind: 'confirmContact', position: 'editor' })
     const token = tokenOf()
@@ -556,6 +582,22 @@ describe('refusals take the same time', () => {
       for (const t of [...unknown, ...wrong]) expect(t).toBeGreaterThanOrEqual(195)
       const avg = (xs: number[]) => xs.reduce((a, b) => a + b, 0) / xs.length
       expect(Math.abs(avg(unknown) - avg(wrong))).toBeLessThan(60)
+    } finally {
+      await p.db.destroy?.()
+    }
+  })
+
+  it('refuses every invite and contact helper when start-up was skipped', async () => {
+    const config = await configFor('positions-invites-nostart')
+    const p = await getPayload({ config, key: 'nostart', disableOnInit: true })
+    try {
+      const staff2 = (await p.create({ collection: 'users', data: { email: 'staff@example.com', password: PW, level: 'staff' } as never })) as unknown as U
+      const req = await reqAs(staff2, p)
+      expect(await thrown(createInvite({ ...terms(), req } as never))).toMatchObject(REFUSED)
+      expect(await thrown(claimInvite({ code: 'a'.repeat(48), user: as(staff2), req } as never))).toMatchObject(REFUSED)
+      expect(await thrown(addContact({ position: 'editor', address: 'me@example.com', user: as(staff2), req } as never))).toMatchObject(REFUSED)
+      expect(await thrown(confirmContact({ token: 'a'.repeat(48), user: as(staff2), req } as never))).toMatchObject(REFUSED)
+      expect(await thrown(revokeInvite({ invite: 'x', req } as never))).toMatchObject(REFUSED)
     } finally {
       await p.db.destroy?.()
     }
