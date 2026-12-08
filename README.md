@@ -2,7 +2,7 @@
 
 Positions for Payload: scoped, dated grants people hold on a site, an organization or a project, with host-defined types, grant rules and an audit trail.
 
-**Status:** early, 0.x. 0.2.2 is the latest release. Releases go to npm as `@extantape/payload-plugin-positions`. The 181 tests run against a real Payload with an in-memory MongoDB. It hasn't been tried in a real app, and the admin screens haven't been looked at in a browser.
+**Status:** early, 0.x. 0.2.2 is the latest release. Releases go to npm as `@extantape/payload-plugin-positions`. The 190 tests run against a real Payload with an in-memory MongoDB. It hasn't been tried in a real app, and the admin screens haven't been looked at in a browser.
 
 ## Agreed scope
 
@@ -29,7 +29,7 @@ The scope agreed with Captive Origins:
 - **Audit hooks** before and after grant, accept, revoke, expiry, pause, resume and end-date change. A failing `before` hook stops the change. A failing `after` hook is logged. If it failed on a database call made with `e.req` inside the change's transaction, that transaction is gone, so the change is undone and the call fails (see Lost transactions).
 - **Helpers** that respect start and end dates: `hasPosition` and `positionsOf`.
 - **Answering several grants at once** with `pendingOf` and `answerGrants` (see below).
-- **Granting from an invitation** with `grantFromInvite`, the `grant` of an Invitations offer (see below).
+- **Granting from an invitation** with `canAcceptInvite` and `grantFromInvite`, the `canAccept` and `grant` of an Invitations offer (see below).
 - One live grant per holder, position and scope, enforced by a unique index on a `liveKey` field, so two requests at once can't both get in. **The index has to exist.** On Mongo, set `ensureIndexes: true` on `mongooseAdapter` (it is off by default). On SQL adapters, run a migration that adds a unique index on `position_grants.live_key`.
 - **The plugin wraps the adapter's `db.create` for the grants collection.** Two identical grants at once both pass the check for a live one, and the unique `liveKey` index stops the second. Payload's `afterError` hook never sees the Local API, and a check beforehand can't close the race, so the wrapper turns exactly three errors into the same 403 the check gives: a duplicate key on `liveKey`, a validation error on `liveKey`, and a write conflict (code 112). Any other error, including a duplicate on another index, passes through unchanged. It also wraps `db.create` and `db.updateOne` to stop a grant or a history row being written after its transaction is gone, and wraps `payload.create` and `payload.update` so one request changes one grant at a time (see Lost transactions). The database wrappers are tested on Mongo only. SQL adapters are untested, so check how yours reports a unique violation before relying on it.
 - **A host `where` from `canRead` may dot into the accounts collection** (`holder.email`, or a field inside a row, group or array). Paths are read from the accounts collection's own field list. A path that names no field gives no rows, not an error.
@@ -132,26 +132,27 @@ await answerGrants(payload, req.user, { accept: [first, second], decline: [third
 
 ## Granting from an invitation
 
-Invites live in the Invitations plugin, `@extantape/payload-plugin-invitations`. It sends the link, checks who opens it and records the answer. When the person takes an offer of a position, its `grant` function calls `grantFromInvite`:
+Invites live in the Invitations plugin, `@extantape/payload-plugin-invitations`. It sends the link, checks who opens it and records the answer. Positions gives it two functions: `canAcceptInvite` for the offer's `canAccept`, and `grantFromInvite` for its `grant`. **Set both.**
 
 ```ts
 import { invitations } from '@extantape/payload-plugin-invitations'
-import { grantFromInvite } from '@extantape/payload-plugin-positions'
+import { canAcceptInvite, grantFromInvite } from '@extantape/payload-plugin-positions'
+
+// One mapping from an offer to a grant's terms, used by both.
+const termsOf = (offer) => ({ position: offer.kind, scopeKind: 'project', scopeId: offer.target?.value ?? null })
 
 invitations({
   offers: [{ value: 'editor', label: 'Editor on a project', relationTo: ['projects'] }],
-  // Optional: the same check as your refuseGrant, so a refused account keeps its link unspent.
-  canAccept: ({ user }) => !user.underage,
+  // Required: runs your refuseGrant before the link is spent or any answer is recorded.
+  canAccept: ({ req, invitation, offers, user }) =>
+    canAcceptInvite({ inviter: invitation.invitedBy ?? null, holder: user, positions: offers.map(termsOf), req }),
   grant: ({ req, invitation, offer, user }) =>
-    grantFromInvite({
-      inviter: invitation.invitedBy ?? null,
-      holder: user,
-      position: { position: offer.kind, scopeKind: 'project', scopeId: offer.target?.value ?? null },
-      req,
-    }),
+    grantFromInvite({ inviter: invitation.invitedBy ?? null, holder: user, position: termsOf(offer), req }),
   // ...send, linkUrl and the rest, as the Invitations README says.
 })
 ```
+
+**Why `canAccept` is required.** Invitations spends the link and records the offer as accepted before it calls `grant`, and it keeps that record when `grant` refuses. Without `canAccept`, staff would see a child's invitation marked accepted with no grant behind it, and could work out that your veto refused them. `canAcceptInvite` runs your `refuseGrant` veto for the holder and every offered position first, the same way the accept path does: on the plugin's own request, signed in as the holder. It answers exactly `true` when every veto lets the grant through, and `false` for anything else, including a veto that throws, a holder it can't find or one from another collection. It never throws and writes nothing. Invitations then refuses with its one plain message, and the link stays unspent. Don't write your own age check here; use the helper, so the two can't drift apart.
 
 `grantFromInvite({ inviter, holder, position, req })` makes the grant **in the inviter's name** at the moment the offer is accepted, and the holder accepts it, in one transaction with a history row each. `position` takes the same terms as a new grant. It returns `{ grant: id }`.
 
@@ -159,17 +160,20 @@ Nothing is taken on trust from when the invitation was sent. Before anything is 
 
 1. `canGrant` for the inviter and these terms. Only an exact `true` passes, so an inviter who has lost the right since can't have the offer taken.
 2. The inviter isn't the holder, unless you set `allowSelfGrant`.
-3. Your `refuseGrant` veto for the holder. Only `null` or nothing goes ahead. A throw or any other answer is a no.
+3. Your `refuseGrant` veto for the holder, signed in as the holder. Only `null` or nothing goes ahead. A throw or any other answer is a no. It runs before any write, so `beforeGrant` never runs for a holder it refuses.
 
-Each refusal, and an inviter or holder it can't find, throws the **same plain Forbidden**, with no reason. Nothing is written and no audit hook runs. The Invitations plugin then tells the person only that the offer was refused.
+Each refusal, and an inviter or holder it can't find, throws the **same plain Forbidden**, built from the plugin's own request, with no reason. Nothing is written and no audit hook runs. Invitations then tells the person only that the offer was refused. A `canGrant` or self-grant refusal still leaves the offer recorded as accepted on the Invitations side; those are about the sender, not the holder.
 
 - **The inviter is an argument.** `req.user` is never taken as the inviter, and the inviter's account is read again by id, so fields passed with it count for nothing. `req` can have nobody signed in.
+- **One users collection.** An inviter or holder passed as an object whose `collection` isn't the plugin's `users` is refused. Give Invitations the same users collection (`usersSlug`) as Positions.
 - **Someone who already holds the position** gets the grant path's own 403, "That account already holds this position here.", after the three checks pass. Nothing is kept. Your `beforeGrant` hook may have run by then.
 - **Transactions.** It opens one of its own on a fresh request and never joins the caller's, so a refusal or a failure leaves the Invitations answer as it was. With transactions off it refuses with the `transactions-required` marker before any check, unless you set `allowWithoutTransactions`. A failing `before` hook undoes the grant and the accept together. The `after` hooks run once the commit has gone through.
+- **A grant outlives a rollback of yours.** Because it commits on its own, a grant stays if your own transaction around the Invitations answer is rolled back afterwards. Revoke it by hand if that happens.
+- **With `allowWithoutTransactions` on**, nothing is rolled back: if the accept step fails (a failing `beforeAccept` hook, say), the grant is left pending in the inviter's name. The holder can accept it later, or you can revoke it.
 - **No time floor.** Invitations owns timing and refusals to the person.
 - **The scope.** `offer.target.relationTo` is a collection slug; map it to one of your `scopeKinds`.
 
-**Tested:** against a real Payload with an in-memory MongoDB, with a made-up site (13 tests). **Not tested:** against the real Invitations plugin. The example above follows its `grant` and `canAccept` types in 0.1.0, but the two have not been run together.
+**Tested:** against a real Payload with an in-memory MongoDB, with a made-up site (22 tests). **Not tested:** against the real Invitations plugin. The example above follows its `grant` and `canAccept` types in 0.1.0, but the two have not been run together.
 
 ## Limits
 

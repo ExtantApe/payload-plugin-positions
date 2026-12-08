@@ -2,7 +2,7 @@
 
 Invites live in the Invitations plugin, `@extantape/payload-plugin-invitations` (owner ruling, 2026-12-08, through the chief of staff). Positions had its own invite code in PR #12. It was cut before any release, and these are the things its review found that Invitations has to hold too. Each one had a test in Positions, and each test failed when its guard was removed. Where Invitations works differently (it binds an invitation to an email address and a single link, not to codes), the requirement applies to its own equivalent step.
 
-Positions still does its part at the `grant` step: `grantFromInvite` asks `canGrant`, the self-grant rule and the `refuseGrant` veto again, and refuses each the same way. The list below is what Invitations owns.
+Positions still does its part: `canAcceptInvite` runs the `refuseGrant` veto at the `canAccept` step, and `grantFromInvite` asks `canGrant`, the self-grant rule and the veto again at the `grant` step, refusing each the same way. The list below is what Invitations owns.
 
 ## The requirements
 
@@ -13,6 +13,7 @@ Positions still does its part at the `grant` step: `grantFromInvite` asks `canGr
 5. **No self-claim.** The inviter can't take their own offer.
 6. **A claim is one conditional write.** The invitation goes from open to taken in a single write that matches its status (and, for Invitations, its current token hash), so of two claims at once only one wins.
 7. **Every refusal is identical.** Unknown, malformed, wrong, used, withdrawn, expired, wrong-person and vetoed all give the same status and the same body, with no reason.
+8. **Never record an accepted offer the host's grant refused.** Today Invitations spends the link and records the offer as accepted before it calls `grant`, and keeps that record when `grant` throws. Staff who read the record then see an accepted offer with no grant behind it, and can work out that a child was vetoed. Invitations must not record an accepted offer that `grant` refused, or, until it does, the host must set `canAccept` to Positions' `canAcceptInvite`, which runs the same veto before anything is spent or recorded. The Positions README makes `canAccept` required for this reason.
 
 ## The shape of the test for requirement 1
 

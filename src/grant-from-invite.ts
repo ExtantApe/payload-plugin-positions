@@ -36,6 +36,69 @@ const setUser = (req: PayloadRequest, user: unknown) => {
   ;(req as { user: unknown }).user = user
 }
 
+/** An account's id, or null. An object naming another collection than the plugin's users is null too. */
+const accountId = (value: unknown, users: string): string | number | null => {
+  if (value && typeof value === 'object') {
+    const collection = (value as { collection?: unknown }).collection
+    if (collection !== undefined && collection !== users) return null
+  }
+  return idOf(value)
+}
+
+const termsOf = (p: InviteTerms) => ({ position: p.position, scopeKind: p.scopeKind ?? null, scopeId: p.scopeId ?? null, startsAt: p.startsAt ?? null, endsAt: p.endsAt ?? null })
+
+/**
+ * The host's veto for the holder, asked as the accept path asks it: on the plugin's own request, signed in as the holder.
+ * True only when it lets the grant through. A throw or any answer but null or nothing is false, and the reason is dropped.
+ */
+async function vetoAllows(rt: Runtime, work: PayloadRequest, holder: object, holderId: string | number, terms: ReturnType<typeof termsOf>, inviterId: string | number | null): Promise<boolean> {
+  setUser(work, holder)
+  try {
+    await rt.rules.vetoed(work, { ...terms, holder: holderId, status: 'pending', grantedBy: inviterId } as unknown as PositionGrant, 'grant')
+    return true
+  } catch {
+    return false
+  }
+}
+
+export type CanAcceptInviteArgs = {
+  /** The account taking the offers, as an id or as `{ id }`. */
+  holder: string | number | { id: string | number }
+  /** The terms of each position offered, as `grantFromInvite` will get them. */
+  positions: InviteTerms[]
+  /** The account that sent the invitation, if known. The veto sees it as the grant's `grantedBy`. */
+  inviter?: string | number | { id: string | number } | null
+  req: PayloadRequest
+}
+
+/**
+ * The body of a host's `canAccept` for Invitations offers of positions. It runs the host's `refuseGrant` veto for the
+ * holder and each position, the same way the accept path does, before Invitations spends the link or records an answer.
+ * Exactly `true` when every veto lets the grant through. `false` for anything else: a veto that throws, a holder it can't
+ * find or from another collection, no positions, or a plugin that wasn't started. It never throws and writes nothing.
+ */
+export async function canAcceptInvite(args: CanAcceptInviteArgs): Promise<boolean> {
+  try {
+    const payload = args?.req?.payload
+    const rt = payload ? runtimes.get(payload) : undefined
+    if (!payload || !rt) return false
+    const holderId = accountId(args.holder, rt.users)
+    const hasInviter = args.inviter !== undefined && args.inviter !== null
+    const inviterId = hasInviter ? accountId(args.inviter, rt.users) : null
+    const list: unknown = args.positions
+    if (holderId === null || (hasInviter && inviterId === null)) return false
+    if (!Array.isArray(list) || list.length === 0 || list.some((p) => !p || typeof p !== 'object')) return false
+    const work = (await createLocalReq({}, payload)) as PayloadRequest
+    const holderDoc = await payload.findByID({ collection: rt.users as never, id: holderId as never, depth: 0, overrideAccess: true, req: work }).catch(() => null)
+    if (!holderDoc) return false
+    const holder = { ...(holderDoc as object), collection: rt.users }
+    for (const p of list as InviteTerms[]) if (!(await vetoAllows(rt, work, holder, holderId, termsOf(p), inviterId))) return false
+    return true
+  } catch {
+    return false
+  }
+}
+
 /**
  * The body of a host's `grant` function for an Invitations offer of a position. It makes the grant in the inviter's name
  * at the moment the offer is accepted, and the holder accepts it, in one transaction of its own with a history row each.
@@ -54,16 +117,17 @@ export async function grantFromInvite(args: GrantFromInviteArgs): Promise<{ gran
   const req = args?.req
   const payload = req?.payload
   const rt = payload ? runtimes.get(payload) : undefined
-  const no = () => new Forbidden(req?.t)
-  if (!payload || !rt) throw no()
-  const inviterId = idOf(args.inviter)
-  const holderId = idOf(args.holder)
+  if (!payload) throw new Forbidden()
+  // A request of the plugin's own, so neither the caller's user, its language nor its transaction is used.
+  const work = (await createLocalReq({}, payload)) as PayloadRequest
+  const no = () => new Forbidden(work.t)
+  if (!rt) throw no()
+  const inviterId = accountId(args.inviter, rt.users)
+  const holderId = accountId(args.holder, rt.users)
   const p = args.position
   if (inviterId === null || holderId === null || !p || typeof p !== 'object') throw no()
-  const terms = { position: p.position, scopeKind: p.scopeKind ?? null, scopeId: p.scopeId ?? null, startsAt: p.startsAt ?? null, endsAt: p.endsAt ?? null }
+  const terms = termsOf(p)
 
-  // A request of the plugin's own, so neither the caller's user nor its transaction is used.
-  const work = (await createLocalReq({}, payload)) as PayloadRequest
   try {
     await initTransaction(work)
     const transaction = await work.transactionID
@@ -85,12 +149,8 @@ export async function grantFromInvite(args: GrantFromInviteArgs): Promise<{ gran
     if (!(await rt.rules.canGrant(work, { data: { ...terms, holder: holderId } as Partial<PositionGrant>, change: 'grant' }))) throw no()
     // 2. Not their own account, unless the host opted in.
     if (!rt.allowSelfGrant && String(inviterId) === String(holderId)) throw no()
-    // 3. The host's veto for the holder. A throw or any answer but null or nothing is a no, and the reason is dropped.
-    try {
-      await rt.rules.vetoed(work, { ...terms, holder: holderId, status: 'pending', grantedBy: inviterId } as unknown as PositionGrant, 'grant')
-    } catch {
-      throw no()
-    }
+    // 3. The host's veto, signed in as the holder as at an accept, so no hook runs for a holder it refuses.
+    if (!(await vetoAllows(rt, work, holder, holderId, terms, inviterId))) throw no()
 
     // The grant path itself: made by the inviter (canGrant and the self-grant rule asked once more), accepted by the holder
     // (the veto asked once more), each with its history row and audit hooks.

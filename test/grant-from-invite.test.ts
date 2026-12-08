@@ -285,6 +285,16 @@ describe('grantFromInvite', () => {
       await grantFromInvite({ inviter: granter.id, holder: holder.id, position: terms(), req: await reqAs(null, bare) } as never)
       const [row] = await raw('position-grants', bare)
       expect(row).toMatchObject({ status: 'active' })
+      // As the README says: with nothing to roll back, a failed accept leaves the grant pending in the inviter's name.
+      const second = await make('second@example.com', { level: 'member' }, bare)
+      host.beforeAccept = () => {
+        throw new Error('audit store down')
+      }
+      expect(await thrown(grantFromInvite({ inviter: granter.id, holder: second.id, position: terms(), req: await reqAs(null, bare) } as never))).toMatchObject({ status: 403 })
+      const left = (await raw('position-grants', bare)).filter((g) => String(g.holder) === String(second.id))
+      expect(left).toHaveLength(1)
+      expect(left[0]).toMatchObject({ status: 'pending' })
+      expect(String(left[0]!.grantedBy)).toBe(String(granter.id))
     } finally {
       await bare.db.destroy?.()
     }

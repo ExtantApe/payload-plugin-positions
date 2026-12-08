@@ -6,7 +6,7 @@ import type { PositionsOptions } from './types.js'
 
 export { answerGrants, type AnsweredGrants, type GrantAnswers } from './answer.js'
 export { expireGrants } from './expire.js'
-export { grantFromInvite, type GrantFromInviteArgs, type InviteTerms } from './grant-from-invite.js'
+export { canAcceptInvite, grantFromInvite, type CanAcceptInviteArgs, type GrantFromInviteArgs, type InviteTerms } from './grant-from-invite.js'
 export { hasPosition, inForce, MAX_ANSWERS, pendingOf, positionsOf, type HeldPosition, type HelperOptions } from './helpers.js'
 export * from './types.js'
 

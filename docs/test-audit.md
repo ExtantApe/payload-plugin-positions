@@ -2,6 +2,12 @@
 
 Kept by this repo's owning session, per `~/Code/CLAUDE.md`, "Test self-audits". Newest first.
 
+## 2026-12-08: security review of grantFromInvite
+
+- Promises checked: `canAcceptInvite` answers exactly `true` only when the veto lets every offered position through, and `false` for a vetoed minor, a veto that throws or answers oddly, a holder it can't find or from another collection, no positions, bad input and start-up skipped, writing nothing and never throwing; both functions ask the veto signed in as the holder, so `beforeGrant` never runs for a vetoed holder; an inviter or holder from another collection is refused; a veto's own error or reason never gets out; with `allowWithoutTransactions`, a failed accept leaves the grant pending, as the README says.
+- Added: 9 tests (190 in all), committed failing before the code, and a check added to the existing no-transactions test. Checked by mutation: removing the sign-in as the holder, the collection check or the veto in `canAcceptInvite` each fails at least one test. Removing only the catch around the early veto does not fail a test, because the veto refusal is already the plain Forbidden when the request is signed in; removing the catch and the sign-in together fails six.
+- Skipped: a test that the Forbidden comes from the plugin's own request rather than the caller's `req.t` (both give the same English message here; a second language isn't set up in the test site).
+
 ## 2026-12-08: invites cut, grantFromInvite added
 
 - Removed: `test/invites.test.ts` (39 tests) with the invite code it covered, by owner ruling that invites live in the Invitations plugin. This supersedes the two invite entries below, which stay as the record. Its requirements are handed to Invitations in `docs/k931-requirements.md`. The plugin test again expects exactly the two collections.
