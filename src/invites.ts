@@ -581,7 +581,8 @@ export async function removeContact(args: { position: string; user: unknown; req
 
 /**
  * Sends a position notice (a grant offered, ending or ended) to the holder's confirmed contact address for that
- * position type, through `sendMail`. An unconfirmed address, no address or a failed send gives 0; sent gives 1. Server
+ * position type, through `sendMail`. A holder the `refuseGrant` veto refuses is never mailed. A vetoed holder, an
+ * unconfirmed address, no address or a failed send all give 0; sent gives 1. Nothing is written. Server
  * code calls it, after its own commit, so a notice never announces a change that was undone.
  */
 export async function notifyHolder(args: { grant: string | number; about: (typeof ABOUT)[number]; req: PayloadRequest }): Promise<0 | 1> {
@@ -594,6 +595,13 @@ export async function notifyHolder(args: { grant: string | number; about: (typeo
   if (!grant) return 0
   const holder = idOf(grant.holder)
   if (holder === null) return 0
+  // The veto, the same way as at a claim, for every holder, so a vetoed holder (a minor, say) is never mailed. It runs
+  // before the address is looked at, and a vetoed holder gets the same 0 as an address that isn't confirmed.
+  try {
+    await rt.rules.vetoed(read, { ...grant, holder, status: grant.status ?? 'pending' } as PositionGrant, 'grant')
+  } catch {
+    return 0
+  }
   const contact = (await req.payload.find({ collection: CONTACTS as never, where: { key: { equals: contactKey(holder, grant.position) } }, limit: 1, pagination: false, depth: 0, overrideAccess: true, req: read })).docs[0] as unknown as ContactRow | undefined
   const address = contact?.confirmedAt ? normalEmail(contact.address) : null
   if (!address) return 0

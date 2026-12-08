@@ -2,7 +2,7 @@
 
 Positions for Payload: scoped, dated grants people hold on a site, an organization or a project, with host-defined types, grant rules and an audit trail.
 
-**Status:** early, 0.x. 0.2.2 is the latest release. Releases go to npm as `@extantape/payload-plugin-positions`. The 203 tests run against a real Payload with an in-memory MongoDB. It hasn't been tried in a real app, and the admin screens haven't been looked at in a browser.
+**Status:** early, 0.x. 0.2.2 is the latest release. Releases go to npm as `@extantape/payload-plugin-positions`. The 207 tests run against a real Payload with an in-memory MongoDB. It hasn't been tried in a real app, and the admin screens haven't been looked at in a browser.
 
 ## Agreed scope
 
@@ -176,7 +176,7 @@ await pendingFor(req.user, { req }) // the signed-in person's own pending grants
 
 **Contact addresses.** Each person can keep one contact address per position type, for mail about that position. `addContact` saves it and sends a confirmation link through `sendMail`. `confirmContact` takes the token from that link, only from the person who added it, signed in. A token lasts 7 days and five wrong tries end it. `removeContact` takes the address away. Replacing an address unconfirms it until the new one is confirmed. If the mail can't be sent, nothing is saved.
 
-**Position mail.** `notifyHolder({ grant, about, req })`, with `about` one of `offered`, `ending` or `ended`, sends a notice to the holder's confirmed address for that position type. An address that isn't confirmed gets nothing. Call it from your own code after your change has committed. The plugin never sends mail itself, and it only ever asks `sendMail` for invites, confirmations and these notices. **Never send sign-in or security mail to contact addresses**; those belong to the account's own email.
+**Position mail.** `notifyHolder({ grant, about, req })`, with `about` one of `offered`, `ending` or `ended`, sends a notice to the holder's confirmed address for that position type. An address that isn't confirmed gets nothing, and neither does a holder your `refuseGrant` veto refuses: the veto runs for every notice, the same way as at a claim, so a stored address of a minor is never mailed an offer. Both give the same answer, 0, so an adult who can see that count can't tell a vetoed holder from an unconfirmed address. Call it from your own code after your change has committed. The plugin never sends mail itself, and it only ever asks `sendMail` for invites, confirmations and these notices. **Never send sign-in or security mail to contact addresses**; those belong to the account's own email.
 
 **Who can see what.** Invites, and the people's contact addresses, can't be created, changed or deleted through Payload, by anyone, server code included. Only the plugin's own helpers write them, each write in a transaction. Invites are read only by people `canReadPrivate` answers exactly `true` for. Contact addresses are read by their owner and by those people. The code and address hashes are never shown to anyone.
 
@@ -188,7 +188,7 @@ Limits:
 - **Someone has to be signed in to spend a try.** A wrong code with nobody signed in is refused without spending one.
 - **An invite past its 30 days still shows `open`** in the admin until someone tries it. It can't be claimed.
 - **Changing Payload's `secret` ends every open invite and confirmation link**, because the hashes are keyed with it.
-- **A claim by someone who already holds the position** gets the same refusal as everything else, and the invite stays open.
+- **A claim by someone who already holds the position** gets the same refusal as everything else, and the invite stays open. Your `refuseGrant`, `beforeClaim` and `beforeGrant` can run before that claim is refused, because it is only found when the grant is written.
 - **Without start-up** (see Transactions) none of the invite or contact helpers work: they refuse.
 - `addContact` sends a mail each time it is called. Limit how often your route can call it.
 - Tested on Mongo only.

@@ -2,6 +2,12 @@
 
 Kept by this repo's owning session, per `~/Code/CLAUDE.md`, "Test self-audits". Newest first.
 
+## 2026-12-08: review fixes for invites
+
+- Promises checked: a wrong code spends a try only when someone is signed in; a confirmation whose tries run out between its checks and its write is refused; a helper whose transaction never opens refuses with the marker and writes nothing; a position notice never reaches a holder the veto refuses, gives the same 0 as an unconfirmed address and writes nothing, and a veto that throws is a no.
+- Added: four tests (207 in all), written before the `notifyHolder` fix. Checked by removing each guard in turn (spending the try before the caller check, the `triesLeft > 0` condition on the confirming write, the transaction check in the helpers, the veto in `notifyHolder`): each fails its test.
+- Skipped: a veto on `addContact` (not wanted: the address is the person's own, and nothing is sent to it but its confirmation).
+
 ## 2026-12-08: invites, claims and contact addresses
 
 - Promises checked: invites and contacts are written only by the plugin, never through Payload, server code included; a code has at least 128 random bits, is shown once and stored only as a hash; an email invite never hands its code to the inviter or stores the address; a claim needs a signed-in person who is the user passed in; the order open, tries, intended holder, veto, then grant and accept in one transaction with history rows; five wrong codes end an invite, also when they arrive together; unknown, malformed, wrong, used, revoked, expired, wrong-person and vetoed claims get one identical answer; a vetoed claim writes nothing and runs no hook, and its answer never says why; unknown and wrong codes do the same hashing work and take at least the floor; a veto, `canGrant` or `sendMail` that throws or answers anything but the go-ahead is a no; the inviter can't claim their own invite, and one who has lost `canGrant` can't have it claimed; two claims at once let one through; revoking goes through `canRevoke`; contact confirmation is for the holder only, with five tries; an unconfirmed address gets no position mail; `pendingFor` lists only the caller's own; the caller's request keeps its context and gets no transaction.
