@@ -48,6 +48,21 @@ const accountId = (value: unknown, users: string): string | number | null => {
 const termsOf = (p: InviteTerms) => ({ position: p.position, scopeKind: p.scopeKind ?? null, scopeId: p.scopeId ?? null, startsAt: p.startsAt ?? null, endsAt: p.endsAt ?? null })
 
 /**
+ * The yeses `canAcceptInvite` gave, per caller's request: one entry per holder and terms. Only a yes is recorded, so an
+ * entry is the answer itself. `grantFromInvite` needs one on the same request and uses it up.
+ */
+const yeses = new WeakMap<object, Set<string>>()
+const yesKey = (holderId: string | number, t: ReturnType<typeof termsOf>) =>
+  JSON.stringify([String(holderId), t.position, t.scopeKind, t.scopeId === null ? null : String(t.scopeId), t.startsAt, t.endsAt])
+function takeYes(req: object, holderId: string | number, terms: ReturnType<typeof termsOf>): boolean {
+  const key = yesKey(holderId, terms)
+  const yes = yeses.get(req)
+  if (!yes?.has(key)) return false
+  yes.delete(key)
+  return true
+}
+
+/**
  * The host's veto for the holder, asked as the accept path asks it: on the plugin's own request, signed in as the holder.
  * True only when it lets the grant through. A throw or any answer but null or nothing is false, and the reason is dropped.
  */
@@ -92,7 +107,12 @@ export async function canAcceptInvite(args: CanAcceptInviteArgs): Promise<boolea
     const holderDoc = await payload.findByID({ collection: rt.users as never, id: holderId as never, depth: 0, overrideAccess: true, req: work }).catch(() => null)
     if (!holderDoc) return false
     const holder = { ...(holderDoc as object), collection: rt.users }
-    for (const p of list as InviteTerms[]) if (!(await vetoAllows(rt, work, holder, holderId, termsOf(p), inviterId))) return false
+    const all = (list as InviteTerms[]).map(termsOf)
+    for (const terms of all) if (!(await vetoAllows(rt, work, holder, holderId, terms, inviterId))) return false
+    // The yes is kept on the caller's request, which Invitations hands to `grant` next, so `grantFromInvite` can require it.
+    let yes = yeses.get(args.req)
+    if (!yes) yeses.set(args.req, (yes = new Set()))
+    for (const terms of all) yes.add(yesKey(holderId, terms))
     return true
   } catch {
     return false
@@ -102,6 +122,10 @@ export async function canAcceptInvite(args: CanAcceptInviteArgs): Promise<boolea
 /**
  * The body of a host's `grant` function for an Invitations offer of a position. It makes the grant in the inviter's name
  * at the moment the offer is accepted, and the holder accepts it, in one transaction of its own with a history row each.
+ *
+ * It refuses unless `canAcceptInvite` said yes on this same request, for this holder and these terms, and uses that yes
+ * up. Invitations passes one request to `canAccept` and then `grant`, so a host that leaves out `canAccept` gets every
+ * grant refused. Called without Invitations, call `canAcceptInvite` first with the same `req`.
  *
  * Nothing is trusted from the time the invitation was sent. Before anything is written it checks, again: that `canGrant`
  * answers exactly `true` for the inviter and these terms; that the inviter isn't the holder (unless the host set
@@ -122,11 +146,19 @@ export async function grantFromInvite(args: GrantFromInviteArgs): Promise<{ gran
   const work = (await createLocalReq({}, payload)) as PayloadRequest
   const no = () => new Forbidden(work.t)
   if (!rt) throw no()
-  const inviterId = accountId(args.inviter, rt.users)
-  const holderId = accountId(args.holder, rt.users)
-  const p = args.position
-  if (inviterId === null || holderId === null || !p || typeof p !== 'object') throw no()
-  const terms = termsOf(p)
+  let inviterId: string | number | null
+  let holderId: string | number | null
+  let terms: ReturnType<typeof termsOf>
+  try {
+    inviterId = accountId(args.inviter, rt.users)
+    holderId = accountId(args.holder, rt.users)
+    const p = args.position
+    if (inviterId === null || holderId === null || !p || typeof p !== 'object') throw no()
+    terms = termsOf(p)
+  } catch {
+    // Whatever the arguments threw (a getter, say), the answer is the plain refusal.
+    throw no()
+  }
 
   try {
     await initTransaction(work)
@@ -136,6 +168,8 @@ export async function grantFromInvite(args: GrantFromInviteArgs): Promise<{ gran
       payload.logger.error('positions: refusing a grant from an invitation because the database has transactions off. Turn them on, or set allowWithoutTransactions.')
       throw transactionsRequired()
     }
+    // Only after canAcceptInvite said yes on this same request, for this holder and these terms. Used once.
+    if (!takeYes(req, holderId, terms)) throw no()
 
     const find = (id: string | number) => payload.findByID({ collection: rt.users as never, id: id as never, depth: 0, overrideAccess: true, req: work }).catch(() => null)
     const inviterDoc = await find(inviterId)

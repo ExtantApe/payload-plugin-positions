@@ -223,7 +223,7 @@ describe('grantFromInvite', () => {
       await thrown(give('000000000000000000000000', alice.id, req)), // no such inviter
       await thrown(give(staff.id, '000000000000000000000000', req)), // no such holder
       await thrown(give(null, alice.id, req)), // no inviter at all
-      await thrown(giveUnmarked(staff.id, alice.id, req)), // no canAccept on this request
+      await thrown(giveUnmarked(staff.id, alice.id, await reqAs(null))), // no canAccept on this request
     ]
     for (const e of seen) expect(e).toEqual(seen[0])
     expect(seen[0]).toMatchObject(REFUSED)
@@ -326,6 +326,9 @@ describe('grantFromInvite', () => {
 
   it('reads the holder again, so a spoofed holder object counts for nothing', async () => {
     const spoof = { id: kid.id, underage: false }
+    expect(await mayAccept(spoof, await reqAs(null))).toBe(false)
+    // A veto that reads the signed-in holder from req.user sees the stored account, never the object passed in.
+    host.refuse = (_holder, r) => ((r.user as { underage?: boolean } | null)?.underage === false ? null : 'Not available for this account.')
     expect(await mayAccept(spoof, await reqAs(null))).toBe(false)
     const req = await reqAs(null)
     await marked(spoof, req)

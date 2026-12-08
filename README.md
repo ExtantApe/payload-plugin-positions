@@ -2,7 +2,7 @@
 
 Positions for Payload: scoped, dated grants people hold on a site, an organization or a project, with host-defined types, grant rules and an audit trail.
 
-**Status:** early, 0.x. 0.2.2 is the latest release. Releases go to npm as `@extantape/payload-plugin-positions`. The 190 tests run against a real Payload with an in-memory MongoDB. It hasn't been tried in a real app, and the admin screens haven't been looked at in a browser.
+**Status:** early, 0.x. 0.2.2 is the latest release. Releases go to npm as `@extantape/payload-plugin-positions`. The 195 tests run against a real Payload with an in-memory MongoDB. It hasn't been tried in a real app, and the admin screens haven't been looked at in a browser.
 
 ## Agreed scope
 
@@ -154,6 +154,10 @@ invitations({
 
 **Why `canAccept` is required.** Invitations spends the link and records the offer as accepted before it calls `grant`, and it keeps that record when `grant` refuses. Without `canAccept`, staff would see a child's invitation marked accepted with no grant behind it, and could work out that your veto refused them. `canAcceptInvite` runs your `refuseGrant` veto for the holder and every offered position first, the same way the accept path does: on the plugin's own request, signed in as the holder. It answers exactly `true` when every veto lets the grant through, and `false` for anything else, including a veto that throws, a holder it can't find or one from another collection. It never throws and writes nothing. Invitations then refuses with its one plain message, and the link stays unspent. Don't write your own age check here; use the helper, so the two can't drift apart.
 
+**`grantFromInvite` refuses unless `canAcceptInvite` said yes first.** Invitations hands the same request to `canAccept` and then to `grant`, so a yes from `canAcceptInvite` is kept on that request, for that holder and those terms, and `grantFromInvite` needs it and uses it up. Use the same mapping from an offer to terms in both, as `termsOf` does above. **If you leave out `canAccept`, every grant is refused:** each invitation is recorded as accepted with no grant behind it, the same for every person, so the record says nothing about who your veto refused. Checked against Invitations 0.1.0 and the codes branch (PR #4), which both pass one request object to `canAccept` and `grant`.
+
+**Calling it without Invitations.** Call `canAcceptInvite` and then `grantFromInvite` with the same `req`, and give the grant only when the first answers `true`. There is no option to skip the first step.
+
 `grantFromInvite({ inviter, holder, position, req })` makes the grant **in the inviter's name** at the moment the offer is accepted, and the holder accepts it, in one transaction with a history row each. `position` takes the same terms as a new grant. It returns `{ grant: id }`.
 
 Nothing is taken on trust from when the invitation was sent. Before anything is written it checks again:
@@ -162,7 +166,15 @@ Nothing is taken on trust from when the invitation was sent. Before anything is 
 2. The inviter isn't the holder, unless you set `allowSelfGrant`.
 3. Your `refuseGrant` veto for the holder, signed in as the holder. Only `null` or nothing goes ahead. A throw or any other answer is a no. It runs before any write, so `beforeGrant` never runs for a holder it refuses.
 
-Each refusal, and an inviter or holder it can't find, throws the **same plain Forbidden**, built from the plugin's own request, with no reason. Nothing is written and no audit hook runs. Invitations then tells the person only that the offer was refused. A `canGrant` or self-grant refusal still leaves the offer recorded as accepted on the Invitations side; those are about the sender, not the holder.
+Each refusal, and an inviter or holder it can't find, throws the **same plain Forbidden**, built from the plugin's own request, with no reason. Nothing is written and no audit hook runs. Invitations then tells the person only that the offer was refused.
+
+**Refusals that still leave an accepted record.** Invitations records the offer as accepted before it calls `grant`, so whenever `grant` refuses, staff see an accepted offer with no grant. Your veto can't cause that, because `canAcceptInvite` runs it first. These can:
+
+- the inviter has lost `canGrant`, or is the holder (both about the sender);
+- the holder already holds the position here;
+- the terms are invalid, such as an unknown position, a scope the position doesn't take, or an end date already past;
+- `canAccept` is missing, so no yes was kept (every grant refused);
+- a failing `before` hook, or a database failure.
 
 - **The inviter is an argument.** `req.user` is never taken as the inviter, and the inviter's account is read again by id, so fields passed with it count for nothing. `req` can have nobody signed in.
 - **One users collection.** An inviter or holder passed as an object whose `collection` isn't the plugin's `users` is refused. Give Invitations the same users collection (`usersSlug`) as Positions.
@@ -173,7 +185,7 @@ Each refusal, and an inviter or holder it can't find, throws the **same plain Fo
 - **No time floor.** Invitations owns timing and refusals to the person.
 - **The scope.** `offer.target.relationTo` is a collection slug; map it to one of your `scopeKinds`.
 
-**Tested:** against a real Payload with an in-memory MongoDB, with a made-up site (22 tests). **Not tested:** against the real Invitations plugin. The example above follows its `grant` and `canAccept` types in 0.1.0, but the two have not been run together.
+**Tested:** against a real Payload with an in-memory MongoDB, with a made-up site (27 tests). **Not tested:** against the real Invitations plugin. The example above follows its `grant` and `canAccept` types in 0.1.0, and its source was read to check that one request reaches both, but the two have not been run together.
 
 ## Limits
 

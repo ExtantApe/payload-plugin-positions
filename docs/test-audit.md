@@ -2,6 +2,12 @@
 
 Kept by this repo's owning session, per `~/Code/CLAUDE.md`, "Test self-audits". Newest first.
 
+## 2026-12-08: second security review of grantFromInvite
+
+- Promises checked: `grantFromInvite` refuses, with the plain Forbidden, before any check or write, unless `canAcceptInvite` said yes on the same request for the same holder and terms, and each yes is used once; a scope id given as a number matches the same id as text; a spoofed holder object never reaches the veto, also through `req.user`; a getter that throws gives the plain refusal from `grantFromInvite` and `false` from `canAcceptInvite`.
+- Added: 5 tests (195 in all), committed failing before the code, a no-yes case in the identical-refusals test, and every other test now gives its yes first, as Invitations does. Checked by mutation: removing the yes check, not using the yes up, merging the passed holder object into the holder for either function (A6), and removing the outer catch of either function (A7) each fails at least one test. The veto's own `holder` argument is always read again by the grant path, so only `req.user` could carry a spoofed holder; the spoof test uses a veto that reads `req.user`.
+- Skipped: a run against the real Invitations plugin (its source was read: one request object reaches `canAccept` and `grant` in 0.1.0 and in the codes branch).
+
 ## 2026-12-08: security review of grantFromInvite
 
 - Promises checked: `canAcceptInvite` answers exactly `true` only when the veto lets every offered position through, and `false` for a vetoed minor, a veto that throws or answers oddly, a holder it can't find or from another collection, no positions, bad input and start-up skipped, writing nothing and never throwing; both functions ask the veto signed in as the holder, so `beforeGrant` never runs for a vetoed holder; an inviter or holder from another collection is refused; a veto's own error or reason never gets out; with `allowWithoutTransactions`, a failed accept leaves the grant pending, as the README says.
