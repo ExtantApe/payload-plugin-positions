@@ -2,6 +2,25 @@
 
 Kept by this repo's owning session, per `~/Code/CLAUDE.md`, "Test self-audits". Newest first.
 
+## 2026-12-08: second security review of grantFromInvite
+
+- Promises checked: `grantFromInvite` refuses, with the plain Forbidden, before any check or write, unless `canAcceptInvite` said yes on the same request for the same holder and terms, and each yes is used once; a scope id given as a number matches the same id as text; a spoofed holder object never reaches the veto, also through `req.user`; a getter that throws gives the plain refusal from `grantFromInvite` and `false` from `canAcceptInvite`.
+- Added: 5 tests (195 in all), committed failing before the code, a no-yes case in the identical-refusals test, and every other test now gives its yes first, as Invitations does. Checked by mutation: removing the yes check, not using the yes up, merging the passed holder object into the holder for either function (A6), and removing the outer catch of either function (A7) each fails at least one test. The veto's own `holder` argument is always read again by the grant path, so only `req.user` could carry a spoofed holder; the spoof test uses a veto that reads `req.user`.
+- Skipped: a run against the real Invitations plugin (its source was read: one request object reaches `canAccept` and `grant` in 0.1.0 and in the codes branch).
+
+## 2026-12-08: security review of grantFromInvite
+
+- Promises checked: `canAcceptInvite` answers exactly `true` only when the veto lets every offered position through, and `false` for a vetoed minor, a veto that throws or answers oddly, a holder it can't find or from another collection, no positions, bad input and start-up skipped, writing nothing and never throwing; both functions ask the veto signed in as the holder, so `beforeGrant` never runs for a vetoed holder; an inviter or holder from another collection is refused; a veto's own error or reason never gets out; with `allowWithoutTransactions`, a failed accept leaves the grant pending, as the README says.
+- Added: 9 tests (190 in all), committed failing before the code, and a check added to the existing no-transactions test. Checked by mutation: removing the sign-in as the holder, the collection check or the veto in `canAcceptInvite` each fails at least one test. Removing only the catch around the early veto does not fail a test, because the veto refusal is already the plain Forbidden when the request is signed in; removing the catch and the sign-in together fails six.
+- Skipped: a test that the Forbidden comes from the plugin's own request rather than the caller's `req.t` (both give the same English message here; a second language isn't set up in the test site).
+
+## 2026-12-08: invites cut, grantFromInvite added
+
+- Removed: `test/invites.test.ts` (39 tests) with the invite code it covered, by owner ruling that invites live in the Invitations plugin. This supersedes the two invite entries below, which stay as the record. Its requirements are handed to Invitations in `docs/k931-requirements.md`. The plugin test again expects exactly the two collections.
+- Promises checked for `grantFromInvite`: the grant is made in the inviter's name and accepted for the holder with history rows; the inviter comes from the argument and never from `req.user`, and its account is read again; `canGrant` is asked again and only an exact `true` passes; no self-grant; the `refuseGrant` veto runs for the holder before anything is written or any hook runs, with a throw or any answer but `null` or nothing refused; every refusal is the same Forbidden; an existing holder gets the grant path's refusal and nothing is kept; a failure part way keeps nothing; no transaction gives the marker before any check, unless `allowWithoutTransactions`; start-up skipped refuses.
+- Added: `test/grant-from-invite.test.ts`, 13 tests (181 in all), committed failing before the code. Checked by mutation, one at a time: removing the `canGrant` check, the self-grant check, the veto or the transaction check, or reading the inviter from `req.user`, each fails at least one test. The `canGrant` check is also made by the grant's own create access, so removing it only fails the test that a refused inviter runs no veto and no hook.
+- Skipped: a run against the real Invitations plugin (not a dependency here; the README says so); SQL adapters.
+
 ## 2026-12-08: review fixes for invites
 
 - Promises checked: a wrong code spends a try only when someone is signed in; a confirmation whose tries run out between its checks and its write is refused; a helper whose transaction never opens refuses with the marker and writes nothing; a position notice never reaches a holder the veto refuses, gives the same 0 as an unconfirmed address and writes nothing, and a veto that throws is a no.

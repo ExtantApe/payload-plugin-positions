@@ -101,6 +101,9 @@ const ms = (v: unknown): number | null => (none(v) ? null : v instanceof Date ? 
 const dateOk = (v: unknown) => none(v) || !Number.isNaN(ms(v))
 const same = (a: unknown, b: unknown) => a !== null && a !== undefined && b !== null && b !== undefined && String(a) === String(b)
 
+/** The refusal for a change that needs a transaction and has none. Its data is exactly `{ refusal: 'transactions-required' }`. */
+export const transactionsRequired = () => new APIError('This can’t be done right now.', 403, { refusal: 'transactions-required' }, true)
+
 /** The error for a change whose transaction went away: a database call failed and the code around it carried on. */
 const lost = () => refuse('The database transaction was lost during this change. Check the grant, then try again.')
 /** The transaction each request was in when its latest grant change began. */
@@ -187,19 +190,10 @@ function eventsOf(prev: Shape, next: Shape): AuditName[] {
 const hookName = (phase: 'before' | 'after', event: AuditName) =>
   `${phase}${event === 'endDate' ? 'EndDateChange' : event[0]!.toUpperCase() + event.slice(1)}` as keyof NonNullable<PositionsOptions['audit']>
 
-/** The plugin's own rules, shared with the invite helpers so both answer the same way. */
+/** The plugin's own grant rules, shared with `grantFromInvite` so both answer the same way. */
 export type PositionRules = {
-  signedIn: (req: PayloadRequest) => ({ id: string | number; collection?: string } & Record<string, unknown>) | null
   canGrant: (req: PayloadRequest, extra?: Partial<AccessArgs>) => boolean | Promise<boolean>
-  canRevoke: (req: PayloadRequest, extra?: Partial<AccessArgs>) => boolean | Promise<boolean>
-  readPrivate: (req: PayloadRequest, grant?: PositionGrant) => Promise<boolean | Where>
-  actor: (req: PayloadRequest) => { collection: string; id: string | number } | null
   vetoed: (req: PayloadRequest, grant: PositionGrant, action: 'grant') => Promise<void>
-  checkTerms: (data: Record<string, unknown>, now: number) => void
-}
-
-export function positionCollections(opts: Required<Pick<PositionsOptions, 'users' | 'positionTypes' | 'scopeKinds'>> & PositionsOptions): CollectionConfig[] {
-  return positionParts(opts).collections
 }
 
 export function positionParts(opts: Required<Pick<PositionsOptions, 'users' | 'positionTypes' | 'scopeKinds'>> & PositionsOptions): { collections: CollectionConfig[]; rules: PositionRules } {
@@ -272,7 +266,7 @@ export function positionParts(opts: Required<Pick<PositionsOptions, 'users' | 'p
     const id = await req.transactionID
     if (id || opts.allowWithoutTransactions === true) return id
     req.payload.logger.error('positions: refusing a change because the database has transactions off. Turn them on, or set allowWithoutTransactions.')
-    throw new APIError('This can’t be done right now.', 403, { refusal: 'transactions-required' }, true)
+    throw transactionsRequired()
   }
 
   /** Who may read grants: the host's `canRead`, or by default anyone `canGrant` allows reads all and everyone else their own. */
@@ -313,7 +307,7 @@ export function positionParts(opts: Required<Pick<PositionsOptions, 'users' | 'p
   }
 
   const run = async (name: keyof NonNullable<PositionsOptions['audit']>, event: AuditEvent, mustPass: boolean): Promise<void> => {
-    const hook = opts.audit?.[name] as AuditHook | undefined
+    const hook: AuditHook | undefined = opts.audit?.[name]
     if (!hook) return
     // `mustPass` marks a `before` hook. An `after` hook of a batch waits until the whole batch has gone through.
     const batch = mustPass ? undefined : held.getStore()
@@ -358,32 +352,6 @@ export function positionParts(opts: Required<Pick<PositionsOptions, 'users' | 'p
     if (opts.allowSelfGrant === true) return
     const me = signedIn(req)
     if (me && same(me.id, idOf(holder))) throw refuse('You can’t do that for your own account.')
-  }
-
-  /**
-   * Checks what a new grant or an invite would give: a known position, the scope it needs (or none), and real dates
-   * with the end still ahead. Fills in the scope fields as they are stored. Throws the refusal for the first problem.
-   */
-  function checkTerms(data: Record<string, unknown>, now: number): void {
-    const type = positionTypes.find((t) => t.value === data.position)
-    if (!type) throw refuse('Unknown position.')
-    if (type.unscoped) {
-      if (data.scopeKind || data.scopeId) throw refuse('This position has no scope.')
-      data.scopeKind = null
-      data.scopeId = null
-    } else {
-      const kind = data.scopeKind
-      if (typeof kind !== 'string' || !data.scopeId || !scopeKinds.some((k) => k.value === kind)) throw refuse('This position needs a scope: pick a kind and an id.')
-      if (type.scopeKinds && !type.scopeKinds.includes(kind)) throw refuse('This position can’t be scoped to that kind.')
-      if (typeof data.scopeId !== 'string' && typeof data.scopeId !== 'number') throw refuse('This position needs a scope: pick a kind and an id.')
-      data.scopeId = String(data.scopeId)
-      if ((data.scopeId as string).length > 200) throw refuse('That scope id is too long.')
-    }
-    if (!dateOk(data.startsAt) || !dateOk(data.endsAt)) throw refuse('Those dates aren’t valid.')
-    const s = ms(data.startsAt)
-    const e = ms(data.endsAt)
-    if (e !== null && e <= now) throw refuse('The end date has already passed.')
-    if (s !== null && e !== null && e <= s) throw refuse('The end date must come after the start date.')
   }
 
   const snapshot = (g: PositionGrant) => ({
@@ -545,11 +513,26 @@ export function positionParts(opts: Required<Pick<PositionsOptions, 'users' | 'p
           // it would skip the grant check on a resume and let a paused or active grant be lifted by the holder accepting.
           if (operation === 'update' && data.status === 'pending' && originalDoc?.status !== 'pending') throw refuse(PENDING)
           if (operation === 'create') {
-            if (!positionTypes.some((t) => t.value === data.position)) throw refuse('Unknown position.')
+            const type = positionTypes.find((t) => t.value === data.position)
+            if (!type) throw refuse('Unknown position.')
             const holder = idOf(data.holder)
             if (holder === null) throw refuse('A grant needs a holder.')
             noSelf(req, holder)
-            checkTerms(data, now)
+            if (type.unscoped) {
+              if (data.scopeKind || data.scopeId) throw refuse('This position has no scope.')
+              data.scopeKind = null
+              data.scopeId = null
+            } else {
+              if (!data.scopeKind || !data.scopeId || !scopeKinds.some((k) => k.value === data.scopeKind))
+                throw refuse('This position needs a scope: pick a kind and an id.')
+              if (type.scopeKinds && !type.scopeKinds.includes(data.scopeKind)) throw refuse('This position can’t be scoped to that kind.')
+              data.scopeId = String(data.scopeId)
+            }
+            if (!dateOk(data.startsAt) || !dateOk(data.endsAt)) throw refuse('Those dates aren’t valid.')
+            const s = ms(data.startsAt)
+            const e = ms(data.endsAt)
+            if (e !== null && e <= now) throw refuse('The end date has already passed.')
+            if (s !== null && e !== null && e <= s) throw refuse('The end date must come after the start date.')
             // Every grant starts pending, for everyone. The host veto runs when the holder accepts.
             data.status = 'pending'
             data.revokedAt = null
@@ -731,7 +714,7 @@ export function positionParts(opts: Required<Pick<PositionsOptions, 'users' | 'p
     },
   }
 
-  return { collections: [grants, history], rules: { signedIn, canGrant, canRevoke, readPrivate, actor, vetoed, checkTerms } }
+  return { collections: [grants, history], rules: { canGrant, vetoed } }
 }
 
 /**
