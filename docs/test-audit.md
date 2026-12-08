@@ -2,6 +2,38 @@
 
 Kept by this repo's owning session, per `~/Code/CLAUDE.md`, "Test self-audits". Newest first.
 
+## 2026-12-08: a history row after a lost transaction
+
+- Promises checked: no history row is kept for a change whose transaction was lost.
+- Added: one test (168 in all) where a host hook on the history loses the transaction before the row is written, for a single accept and a batch decline. Without the fix it leaves an `accept` and a `revoke` row beside pending grants.
+- Skipped: the same with start-up skipped, where the README lists it as a limit.
+
+## 2026-12-07: shared requests, allow options and the sweep
+
+- Promises checked: no grant is saved without its history row when changes share a request; an option that loosens a rule is on only for exactly `true`; the sweep reports no expiry that was rolled back.
+- Added: five tests (167 in all) for a second change on a busy request (five rounds, with the first losing the transaction), changes in turn including the expiry a create makes on the way, stray option values refused at setup, and a sweep that loses a transaction with and without a caller's.
+- Changed: two bulk accept tests no longer expect `updatedAt` to equal `createdAt` on a new grant, since the two can differ by a millisecond. They still check that a refusal leaves `updatedAt` as it was.
+- Skipped: a host's own database calls running beside a grant change on one request (documented as a limit), the one-at-a-time rule with start-up skipped, SQL adapters.
+
+## 2026-12-07: a transaction lost during a change
+
+- Promises checked: no history row is kept, and no change is reported as saved, when its transaction is gone, single or in a batch; a batch runs no `after` hook then; nothing is written when the loss comes before the write.
+- Added: ten tests (162 in all) for a loss in the veto, the `before` and `after` audit hooks, host `afterRead`, `afterChange`, `afterOperation` and field hooks, a hook on the history, and a rollback through a copy of the request. The batch tests showed an `accept` row beside a pending grant before the fix. This replaces the claim below that a refused batch writes nothing, which held only for a loss before the write.
+- Known and documented: a single change runs its `after` hook before the commit, so a loss in that hook or a later one comes after the announcement. The tests for a later `afterChange` and `afterOperation` hook pin that.
+- Skipped: SQL adapters, a lost transaction with start-up skipped or with `allowWithoutTransactions`.
+
+## 2026-12-07: hook ordering and caller identity in a batch
+
+- Promises checked: a refused or failed batch runs no `after` hook; a refused batch writes nothing, even when a host hook loses the transaction; the person answering comes from the signed-in request.
+- Added: six tests (152 in all), each failing before the fix, and the lost-transaction test now covers a `before` hook, which found a grant being saved outside the transaction.
+- Skipped: SQL adapters, a multi-process run, a caller's own commit failing after the hooks have run (the plugin can't see that commit).
+
+## 2026-12-07: answering several grants at once
+
+- Promises checked: only the holder's own pending grants are listed and answered; no user never means server code; one veto or failure undoes everything, the caller's writes included; a decline gives nothing; a revoke that gets there first stands; input is bounded; no transaction means no batch.
+- Added: fifteen tests (146 in all). Checked by removing the ownership check, the user check, the transaction, the lost-transaction guard and the rollback, one at a time: each removal fails at least one test.
+- Skipped: SQL adapters, a multi-process run, a commit that itself fails (the adapter's own behaviour).
+
 ## 2026-11-27: grants can't be duplicated
 
 - Promise checked: no duplicate of a grant is ever made, by a person or server code, over any path. A refusal writes nothing, looks nothing up and answers the same for any id. Ordinary creates work, and create access sees their data.

@@ -1,10 +1,11 @@
 import type { Config, Payload, Plugin } from 'payload'
 
-import { claimLast, keepNoCopy, mapDuplicateGrant, positionCollections } from './collection.js'
+import { claimLast, guardWrites, keepNoCopy, mapDuplicateGrant, oneAtATime, positionCollections } from './collection.js'
 import type { PositionsOptions } from './types.js'
 
+export { answerGrants, type AnsweredGrants, type GrantAnswers } from './answer.js'
 export { expireGrants } from './expire.js'
-export { hasPosition, inForce, positionsOf, type HeldPosition, type HelperOptions } from './helpers.js'
+export { hasPosition, inForce, MAX_ANSWERS, pendingOf, positionsOf, type HeldPosition, type HelperOptions } from './helpers.js'
 export * from './types.js'
 
 /**
@@ -18,7 +19,7 @@ export * from './types.js'
  * was opened is rolled back at once.
  */
 export async function checkTransactions(payload: Pick<Payload, 'db'>, allowWithoutTransactions?: boolean): Promise<void> {
-  if (allowWithoutTransactions) return
+  if (allowWithoutTransactions === true) return
   let id: unknown
   try {
     id = await payload.db.beginTransaction()
@@ -40,6 +41,11 @@ export const positions =
     const users = options.users ?? config.admin?.user ?? 'users'
     if (typeof options.refuseGrant !== 'function' && options.refuseGrant !== false)
       throw new Error('positions: refuseGrant must be a function, or exactly false to say there is no veto. Nothing else turns it off.')
+    // These loosen a safety rule, so a stray value such as the string 'false' must not turn one on.
+    for (const name of ['allowWithoutTransactions', 'allowSelfGrant'] as const) {
+      const value: unknown = options[name]
+      if (value !== undefined && value !== true && value !== false) throw new Error(`positions: ${name} must be exactly true or false, or left out.`)
+    }
     const added = positionCollections({ ...options, users, positionTypes: options.positionTypes ?? [], scopeKinds: options.scopeKinds ?? [] })
     return {
       ...config,
@@ -48,6 +54,8 @@ export const positions =
       onInit: async (payload) => {
         await config.onInit?.(payload)
         mapDuplicateGrant(payload)
+        guardWrites(payload)
+        oneAtATime(payload)
         claimLast(payload as never)
         keepNoCopy(payload as never)
         await checkTransactions(payload, options.allowWithoutTransactions)

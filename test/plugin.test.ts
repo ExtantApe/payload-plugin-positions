@@ -2,11 +2,11 @@ import { mongooseAdapter } from '@payloadcms/db-mongodb'
 import { configToSchema } from '@payloadcms/graphql'
 import { graphql } from 'graphql'
 import { MongoMemoryReplSet } from 'mongodb-memory-server'
-import { buildConfig, createLocalReq, getPayload, handleEndpoints, ValidationError, type Payload } from 'payload'
+import { buildConfig, commitTransaction, createLocalReq, getPayload, handleEndpoints, initTransaction, killTransaction, ValidationError, type Payload } from 'payload'
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 
-import { mapDuplicateGrant } from '../src/collection.js'
-import { checkTransactions, expireGrants, hasPosition, positions, positionsOf, type AuditEvent } from '../src/index.js'
+import { claimLast, mapDuplicateGrant } from '../src/collection.js'
+import { answerGrants, checkTransactions, expireGrants, hasPosition, MAX_ANSWERS, pendingOf, positions, positionsOf, type AuditEvent } from '../src/index.js'
 
 /**
  * A made-up site: users with a level (staff may grant), two position types and two scope kinds, a host veto for anyone
@@ -16,7 +16,7 @@ const PW = 'correct-horse-battery'
 let payload: Payload
 let mongo: MongoMemoryReplSet
 const log: string[] = []
-const answers: { canGrant?: () => unknown; refuse?: (a?: never) => unknown; beforeGrant?: () => void; beforeAccept?: () => void } = {}
+const answers: { canGrant?: () => unknown; refuse?: (a?: never) => unknown; beforeGrant?: () => void; beforeAccept?: (e: AuditEvent) => unknown; afterAccept?: (e: AuditEvent) => unknown; afterRevoke?: (e: AuditEvent) => unknown } = {}
 const accepts: string[] = []
 const seen: { grant?: unknown[]; revoke?: unknown[] } = {}
 const DAY = 86_400_000
@@ -132,16 +132,20 @@ beforeAll(async () => {
           },
           afterGrant: record,
           beforeRevoke: record,
-          afterRevoke: record,
+          afterRevoke: async (e) => {
+            await answers.afterRevoke?.(e)
+            record(e)
+          },
           beforeExpire: record,
           afterExpire: record,
           beforePause: record,
           afterPause: record,
-          beforeAccept: (e) => {
-            if (answers.beforeAccept) answers.beforeAccept()
+          beforeAccept: async (e) => {
+            if (answers.beforeAccept) await answers.beforeAccept(e)
             accepts.push(`${e.phase}:${e.event}`)
           },
-          afterAccept: (e) => {
+          afterAccept: async (e) => {
+            await answers.afterAccept?.(e)
             accepts.push(`${e.phase}:${e.event}`)
           },
           beforeResume: record,
@@ -1148,6 +1152,18 @@ describe('plugin', () => {
     expect(() => positions({ positionTypes: [], scopeKinds: [], refuseGrant: false })(config)).not.toThrow()
   })
 
+  it('refuses at setup an allow option that is not exactly true, false or left out', async () => {
+    const config = { collections: [], secret: 'made-up' } as never
+    const setUp = (name: string, value: unknown) => () => positions({ positionTypes: [], scopeKinds: [], refuseGrant: false, [name]: value } as never)(config)
+    for (const name of ['allowWithoutTransactions', 'allowSelfGrant']) {
+      for (const bad of ['false', 'true', 'yes', '', 0, 1, null, {}, []]) expect(setUp(name, bad), `${name} ${String(bad)}`).toThrow(`${name} must be exactly true or false`)
+      for (const good of [true, false, undefined]) expect(setUp(name, good)).not.toThrow()
+    }
+    // The exported check reads it the same way.
+    const off = { db: { beginTransaction: async () => null } } as never
+    for (const loose of ['false', 'yes', 1, {}]) await expect(checkTransactions(off, loose as never)).rejects.toThrow(/transactions off/)
+  })
+
   it('reads anything but true or a real where from canRead and canReadPrivate as no', async () => {
     const answer: { v: unknown } = { v: true }
     const site = await buildConfig({
@@ -1534,7 +1550,6 @@ describe('seventh review fixes: no bulk update, no leftover bump, clean refusals
     const adult = await pendingFor(alice)
     const rows = (await history()).length
     const before = [await stamps(minor.id), await stamps(adult.id)]
-    expect(before[0]!.updated).toBe(before[0]!.created)
     const bulk = (user: U | null) =>
       payload.update({ collection: 'position-grants' as never, where: { position: { equals: 'editor' } }, data: { status: 'active' } as never, user: (user ? as(user) : undefined) as never, overrideAccess: !user })
     for (const u of [kid, alice, staff, null]) expect(await refused(bulk(u)), String(u?.level)).toMatch(/one at a time/i)
@@ -1543,7 +1558,7 @@ describe('seventh review fixes: no bulk update, no leftover bump, clean refusals
     expect(accepts).toEqual([])
   })
 
-  it('refuses a bulk accept over REST, and updatedAt stays equal to createdAt for a vetoed minor', async () => {
+  it('refuses a bulk accept over REST, and leaves updatedAt alone for a vetoed minor', async () => {
     const minor = await pendingFor(kid)
     const adult = await pendingFor(alice)
     const before = [await stamps(minor.id), await stamps(adult.id)]
@@ -1553,7 +1568,6 @@ describe('seventh review fixes: no bulk update, no leftover bump, clean refusals
       expect(res.body.docs ?? []).toHaveLength(0)
     }
     expect([await stamps(minor.id), await stamps(adult.id)]).toEqual(before)
-    expect(before[0]!.updated).toBe(before[0]!.created)
   })
 
   it('still lets the holder accept one grant by id, and a vetoed minor gets a plain refusal with no bump', async () => {
@@ -2398,5 +2412,659 @@ describe('updates stay inside what the person can read', () => {
         expect(await statusOn(p, inside.id)).toBe('revoked')
       },
     )
+  })
+})
+
+describe('answering several grants at once', () => {
+  type G = { id: string }
+  /** The call a signed-in person makes: their own request, and the user on it. */
+  const answerAs = async (user: U, answer: Parameters<typeof answerGrants>[2], p: Payload = payload) =>
+    answerGrants(p, as(user), answer, { req: await createLocalReq({ user: as(user) }, p) })
+  const make1 = async (data: Record<string, unknown> = {}) => ((await grant({ ...base(), ...data })) as never as G).id
+  const two = async (holder: U = alice) => {
+    const a = await make1({ holder: holder.id })
+    const b = await make1({ holder: holder.id, scopeId: 'p-2' })
+    log.length = 0
+    return [a, b] as const
+  }
+  const revoke = (id: string) =>
+    payload.update({ collection: 'position-grants' as never, id: id as never, data: { status: 'revoked' } as never, user: as(staff), overrideAccess: false })
+  const rows = async () => JSON.stringify([(await grants()).docs, await history()])
+  const thrown = async (p: Promise<unknown>) => {
+    const e = (await p.then(() => null, (err: unknown) => err)) as { status?: number; message?: string } | null
+    return e && { status: e.status, message: e.message }
+  }
+  const FORBIDDEN = { status: 403, message: 'You are not allowed to perform this action.' }
+  const LOST = { status: 403, message: 'The database transaction was lost during this change. Check the grant, then try again.' }
+  const level = async () => ((await payload.findByID({ collection: 'users', id: alice.id })) as never as { level: string }).level
+  /** A caller's own transaction, with a write of its own already in it. */
+  const callers = async () => {
+    const req = await createLocalReq({ user: as(alice) }, payload)
+    await initTransaction(req)
+    await payload.update({ collection: 'users', id: alice.id, data: { level: 'joined' } as never, req })
+    return req
+  }
+
+  it('lists only the person’s own pending grants that can still be accepted', async () => {
+    const [a, b] = await two()
+    await make1({ holder: other.id })
+    const active = await live({ ...base(), scopeId: 'p-3' })
+    const dated = await make1({ scopeId: 'p-4', endsAt: iso(DAY) })
+    const list = await pendingOf(payload, as(alice))
+    expect(list.map((g) => g.id)).toEqual([a, b, dated])
+    expect(list.map((g) => g.id)).not.toContain(active.id)
+    expect(list[0]).toEqual({ id: a, position: 'editor', scope: { kind: 'project', id: 'p-1' }, startsAt: null, endsAt: null })
+    expect((await pendingOf(payload, as(alice), { at: new Date(Date.now() + 2 * DAY) })).map((g) => g.id)).toEqual([a, b])
+    expect(await pendingOf(payload, alice.id)).toHaveLength(3)
+    for (const nobody of [null, undefined, {}, { id: alice.id }, { id: alice.id, collection: 'elsewhere' }])
+      expect(await pendingOf(payload, nobody)).toEqual([])
+  })
+
+  it('accepts and declines together, with the same hooks and history as one at a time', async () => {
+    const [a, b] = await two()
+    expect(await answerAs(alice, { accept: [a, a], decline: [b] })).toEqual({ accepted: [a], declined: [b] })
+    expect([await status0(a), await status0(b)]).toEqual(['active', 'revoked'])
+    expect(accepts).toEqual(['before:accept', 'after:accept'])
+    expect(log).toEqual(['before:revoke', 'after:revoke'])
+    const changes = ((await history()) as unknown as { event: string; by: string }[]).filter((h) => h.event !== 'grant')
+    expect(changes.map((h) => `${h.event} ${h.by}`).sort()).toEqual([`accept users:${alice.id}`, `revoke users:${alice.id}`])
+    expect((await positionsOf(payload, as(alice))).map((g) => g.id)).toEqual([a])
+  })
+
+  it('grants nothing on a decline, and never asks the veto', async () => {
+    const [a, b] = await two()
+    let asked = 0
+    answers.refuse = () => {
+      asked += 1
+      return 'No.'
+    }
+    await answerAs(alice, { decline: [a, b] })
+    expect(asked).toBe(0)
+    expect(accepts).toEqual([])
+    expect(await positionsOf(payload, as(alice))).toEqual([])
+    expect(await pendingOf(payload, as(alice))).toEqual([])
+  })
+
+  it('refuses another person’s grant, even from someone who may revoke it', async () => {
+    const [a] = await two()
+    const [theirs] = await two(other)
+    const mine = ((await payload.create({ collection: 'position-grants' as never, data: { ...base(), holder: staff.id } as never })) as never as G).id
+    log.length = 0
+    const was = await rows()
+    for (const answer of [{ accept: [a, theirs] }, { accept: [a], decline: [theirs] }, { decline: [theirs] }])
+      expect(await thrown(answerAs(alice, answer))).toEqual(FORBIDDEN)
+    for (const person of [staff, revoker]) expect(await thrown(answerAs(person, { decline: [a] }))).toEqual(FORBIDDEN)
+    expect(await thrown(answerAs(staff, { accept: [mine], decline: [a] }))).toEqual(FORBIDDEN)
+    for (const unknown of ['0123456789abcdef01234567', 'not-an-id', 42])
+      expect(await thrown(answerAs(alice, { accept: [a, unknown] }))).toEqual(FORBIDDEN)
+    expect(await rows()).toBe(was)
+    expect([log, accepts]).toEqual([[], []])
+  })
+
+  it('refuses a missing user or a request signed in as someone else, and never acts as server code', async () => {
+    const [a, b] = await two()
+    const was = await rows()
+    for (const nobody of [null, undefined, '', alice.id, {}, { id: alice.id }, { collection: 'users' }, { id: alice.id, collection: 'elsewhere' }]) {
+      // Even on the holder's own signed-in request.
+      const signedIn = await createLocalReq({ user: as(alice) }, payload)
+      expect(await thrown(answerGrants(payload, nobody, { accept: [a] }, { req: signedIn }))).toEqual(FORBIDDEN)
+      expect(await thrown(answerGrants(payload, nobody, {}, { req: signedIn }))).toEqual(FORBIDDEN)
+    }
+    const req = await createLocalReq({ user: as(staff) }, payload)
+    expect(await thrown(answerGrants(payload, as(alice), { accept: [a] }, { req }))).toEqual(FORBIDDEN)
+    expect(await rows()).toBe(was)
+  })
+
+  it('takes the holder only from the signed-in request, never from the object passed in', async () => {
+    const [a] = await two()
+    const was = await rows()
+    const untyped = answerGrants as (...args: unknown[]) => Promise<unknown>
+    const named = { collection: 'users', id: alice.id }
+    expect(await thrown(untyped(payload, named, { accept: [a] }))).toEqual(FORBIDDEN)
+    expect(await thrown(untyped(payload, named, { decline: [a] }, {}))).toEqual(FORBIDDEN)
+    const bare = await createLocalReq({}, payload)
+    expect(await thrown(untyped(payload, named, { accept: [a] }, { req: bare }))).toEqual(FORBIDDEN)
+    expect(bare.user).toBeNull()
+    expect(await rows()).toBe(was)
+    expect([log, accepts]).toEqual([[], []])
+  })
+
+  it('undoes everything on one veto, with the answer a single accept gives', async () => {
+    const [a, b] = await two()
+    const c = await make1({ scopeId: 'p-3' })
+    answers.refuse = (x) => ((x as unknown as { grant: { scopeId: string } }).grant.scopeId === 'p-2' ? 'The private reason.' : null)
+    const single = await thrown(accept(b, alice))
+    const was = await rows()
+    expect(await thrown(answerAs(alice, { accept: [a, b], decline: [c] }))).toEqual(single)
+    expect(single).toEqual(FORBIDDEN)
+    expect(await rows()).toBe(was)
+  })
+
+  it('undoes everything when a hook, the history or an end date fails', async () => {
+    const [a, b] = await two()
+    let calls = 0
+    answers.beforeAccept = () => {
+      if (++calls === 2) throw new Error('down')
+    }
+    let was = await rows()
+    expect(await refused(answerAs(alice, { accept: [a, b] }))).toMatch(/can’t be recorded/)
+    expect(await rows()).toBe(was)
+    delete answers.beforeAccept
+
+    // The history write fails on the second grant, after the first has gone all the way through.
+    const create = payload.db.create.bind(payload.db)
+    let written = 0
+    const spy = vi.spyOn(payload.db, 'create').mockImplementation(async (args) => {
+      if (args.collection === 'position-grant-history' && ++written === 2) throw new Error('history down')
+      return create(args)
+    })
+    try {
+      expect(await refused(answerAs(alice, { accept: [a, b] }))).toBe('history down')
+    } finally {
+      spy.mockRestore()
+    }
+    expect(await rows()).toBe(was)
+
+    const models = (payload.db as unknown as { collections: Record<string, { updateOne: (f: object, u: object) => Promise<unknown> }> }).collections
+    await models['position-grants']!.updateOne({ _id: b }, { $set: { endsAt: new Date(Date.now() - DAY) } })
+    was = await rows()
+    expect(await refused(answerAs(alice, { accept: [a, b] }))).toBe('The end date has already passed.')
+    expect(await rows()).toBe(was)
+  })
+
+  it('stops when a host hook loses the transaction and carries on', async () => {
+    const [a, b] = await two()
+    const was = await rows()
+    const lose = async (e: AuditEvent) => {
+      await e.req.payload.findByID({ collection: 'users', id: '0123456789abcdef01234567', req: e.req }).catch(() => null)
+    }
+    answers.beforeAccept = lose
+    expect(await thrown(answerAs(alice, { accept: [a, b] }))).toEqual(LOST)
+    expect(await rows()).toBe(was)
+    expect(accepts.filter((x) => x.startsWith('after'))).toEqual([])
+    delete answers.beforeAccept
+    // In a caller's transaction the after hooks run before the commit, so one that loses it is refused too.
+    answers.afterAccept = lose
+    const req = await callers()
+    expect(await thrown(answerGrants(payload, as(alice), { accept: [a, b] }, { req }))).toEqual(LOST)
+    expect(await rows()).toBe(was)
+    expect(await level()).toBe('member')
+  })
+
+  type Req = Parameters<typeof killTransaction>[0]
+  type Doc = { scopeId?: string; status?: string }
+  type Hooks = Record<'afterRead' | 'afterChange' | 'afterOperation', unknown[]>
+  const grantsConfig = () =>
+    (payload.collections as unknown as Record<string, { config: { hooks: Hooks; fields: { name?: string; hooks?: { beforeChange?: unknown[] } }[] } }>)['position-grants']!.config
+  /** Fails a database call on the request and carries on, which takes the request's transaction with it. */
+  const swallow = async (req: Req) => {
+    await req.payload!.findByID({ collection: 'users', id: '0123456789abcdef01234567', req }).catch(() => null)
+  }
+  /** A host's own hook on the grants, for as long as `work` runs. It loses the transaction once p-2 is made active. */
+  const withHostHook = async (kind: keyof Hooks, where: 'first' | 'last', work: () => Promise<void>) => {
+    const was = grantsConfig().hooks[kind]
+    const hook = async (a: { doc?: Doc; result?: Doc; req: Req }) => {
+      const doc = a.doc ?? a.result
+      if (doc?.scopeId === 'p-2' && doc.status === 'active') await swallow(a.req)
+      return doc
+    }
+    grantsConfig().hooks[kind] = where === 'first' ? [hook, ...(was ?? [])] : [...(was ?? []), hook]
+    // Start-up puts the plugin's own last `afterOperation` hook behind the host's.
+    if (kind === 'afterOperation') claimLast(payload as never)
+    try {
+      await work()
+    } finally {
+      grantsConfig().hooks[kind] = was
+    }
+  }
+
+  it.each([
+    ['afterRead', 'last'],
+    ['afterChange', 'first'],
+  ] as const)('records and announces nothing in a batch when a host %s hook loses the transaction after the write', async (kind, where) => {
+    const [a, b] = await two()
+    const was = await rows()
+    const sent = outbox()
+    await withHostHook(kind, where, async () => {
+      const own = await thrown(answerAs(alice, { accept: [a, b] }))
+      expect(await rows()).toBe(was)
+      expect(sent).toEqual([])
+      const req = await callers()
+      const joined = await thrown(answerGrants(payload, as(alice), { accept: [a, b] }, { req }))
+      expect(await rows()).toBe(was)
+      expect(sent).toEqual([])
+      expect(await level()).toBe('member')
+      expect([own, joined]).toEqual([LOST, LOST])
+    })
+  })
+
+  it.each([
+    ['afterRead', 'last', false],
+    ['afterChange', 'first', false],
+    ['afterChange', 'last', true],
+    ['afterOperation', 'last', true],
+  ] as const)('never reports a single accept saved when a host %s hook (%s) loses the transaction', async (kind, where, tooLate) => {
+    const [, b] = await two()
+    const was = await rows()
+    const sent = outbox()
+    await withHostHook(kind, where, async () => {
+      for (const who of [alice, null]) expect(await thrown(accept(b, who))).toEqual(LOST)
+    })
+    expect(await rows()).toBe(was)
+    // A hook that runs after the plugin's own is too late to hold the audit hook back.
+    expect(sent).toEqual(tooLate ? ['accepted p-2', 'accepted p-2'] : [])
+  })
+
+  it('announces nothing when a host hook on the history loses the transaction', async () => {
+    const [a] = await two()
+    const was = await rows()
+    const sent = outbox()
+    const hooks = (payload.collections as unknown as Record<string, { config: { hooks: { afterChange: unknown[] } } }>)['position-grant-history']!.config.hooks
+    const kept = hooks.afterChange
+    hooks.afterChange = [
+      async ({ doc, req }: { doc: unknown; req: Req }) => {
+        await swallow(req)
+        return doc
+      },
+    ]
+    try {
+      expect(await thrown(accept(a, alice))).toEqual(LOST)
+    } finally {
+      hooks.afterChange = kept
+    }
+    expect(await rows()).toBe(was)
+    expect(sent).toEqual([])
+  })
+
+  it('keeps no history row when a host hook loses the transaction before the row is written', async () => {
+    const [a, b] = await two()
+    const was = await rows()
+    const sent = outbox()
+    const hooks = (payload.collections as unknown as Record<string, { config: { hooks: { beforeChange: unknown[] } } }>)['position-grant-history']!.config.hooks
+    const kept = hooks.beforeChange
+    hooks.beforeChange = [
+      ...kept,
+      async ({ data, req }: { data: unknown; req: Req }) => {
+        await swallow(req)
+        return data
+      },
+    ]
+    try {
+      expect(await thrown(accept(a, alice))).toEqual(LOST)
+      expect(await thrown(answerAs(alice, { decline: [b] }))).toEqual(LOST)
+    } finally {
+      hooks.beforeChange = kept
+    }
+    expect(await rows()).toBe(was)
+    expect([await status0(a), await status0(b)]).toEqual(['pending', 'pending'])
+    expect(sent).toEqual([])
+  })
+
+  it('sees a transaction rolled back through a copy of the request', async () => {
+    const [a, b] = await two()
+    const was = await rows()
+    const sent = outbox()
+    const hooks = grantsConfig().hooks
+    const kept = hooks.afterRead
+    // The copy shares the transaction, so the failure rolls it back and leaves its id on the request itself.
+    hooks.afterRead = [
+      async ({ doc, req }: { doc: Doc; req: Req }) => {
+        if (doc.status === 'active') await swallow({ ...req } as Req)
+        return doc
+      },
+    ]
+    try {
+      expect(await thrown(accept(a, alice))).toEqual(LOST)
+      expect(await thrown(answerAs(alice, { accept: [a, b] }))).toEqual(LOST)
+    } finally {
+      hooks.afterRead = kept
+    }
+    expect(await rows()).toBe(was)
+    expect(sent).toEqual([])
+  })
+
+  it('refuses a single accept when its own after hook loses the transaction', async () => {
+    const [a] = await two()
+    const was = await rows()
+    answers.afterAccept = (e) => swallow(e.req)
+    expect(await thrown(accept(a, alice))).toEqual(LOST)
+    expect(await rows()).toBe(was)
+  })
+
+  it('writes nothing when the transaction is lost before the write', async () => {
+    const [a] = await two()
+    const was = await rows()
+    const sent = outbox()
+    // In the plugin's `before` audit hook.
+    answers.beforeAccept = (e) => swallow(e.req)
+    expect(await thrown(accept(a, alice))).toEqual(LOST)
+    expect(await rows()).toBe(was)
+    delete answers.beforeAccept
+    // In the host's veto, when it says yes.
+    answers.refuse = (async (x: { req: Req }) => {
+      await swallow(x.req)
+      return null
+    }) as never
+    expect(await thrown(accept(a, alice))).toEqual(LOST)
+    expect(await rows()).toBe(was)
+    delete answers.refuse
+    // In a field hook of the host's, which Payload runs after every collection `beforeChange` hook.
+    const notes = grantsConfig().fields.find((f) => f.name === 'notes')!
+    const hooks = notes.hooks
+    const lose = async ({ req, value }: { req: Req; value: unknown }) => {
+      await swallow(req)
+      return value
+    }
+    notes.hooks = { ...hooks, beforeChange: [lose] }
+    try {
+      expect(await thrown(accept(a, alice))).toEqual(LOST)
+      expect(await thrown(answerAs(alice, { accept: [a] }))).toEqual(LOST)
+      expect(await thrown(grant({ ...base(), scopeId: 'p-9' }))).toEqual(LOST)
+    } finally {
+      notes.hooks = hooks
+    }
+    expect(await rows()).toBe(was)
+    expect(sent).toEqual([])
+  })
+
+  const BUSY = { status: 403, message: 'Another grant change on this request is still running. Wait for it, then try again.' }
+  const changeOn = (req: Req, id: string, status: string) =>
+    payload.update({ collection: 'position-grants' as never, id: id as never, data: { status } as never, overrideAccess: true, req })
+
+  it('refuses a second grant change on a request while the first is running, even as the first loses the transaction', async () => {
+    const [a, b] = await two()
+    const was = await rows()
+    const sent = outbox()
+    const notes = grantsConfig().fields.find((f) => f.name === 'notes')!
+    const hooks = notes.hooks
+    const lose = async ({ originalDoc, req, value }: { originalDoc?: Doc; req: Req; value: unknown }) => {
+      if (originalDoc?.scopeId === 'p-1') await swallow(req)
+      return value
+    }
+    notes.hooks = { ...hooks, beforeChange: [lose] }
+    try {
+      // Several rounds, because the two used to get past the check only some of the time.
+      for (let round = 0; round < 5; round++) {
+        const req = await callers()
+        const [first, second] = await Promise.all([thrown(changeOn(req, a, 'revoked')), thrown(changeOn(req, b, 'revoked'))])
+        expect([first, second]).toEqual([LOST, BUSY])
+        expect(await rows()).toBe(was)
+      }
+    } finally {
+      notes.hooks = hooks
+    }
+    expect(sent).toEqual([])
+    expect(await level()).toBe('member')
+  })
+
+  it('takes grant changes on one request one after another, a change made on the way included', async () => {
+    const [a, b] = await two()
+    const req = await createLocalReq({}, payload)
+    const [first, second] = await Promise.all([thrown(changeOn(req, a, 'revoked')), thrown(changeOn(req, b, 'revoked'))])
+    expect([first, second]).toEqual([null, BUSY])
+    expect([await status0(a), await status0(b)]).toEqual(['revoked', 'pending'])
+    expect(await thrown(changeOn(req, b, 'revoked'))).toBeNull()
+    // A grant past its end is expired by the create that replaces it, on the same request.
+    const old = await make1({ scopeId: 'p-8' })
+    const models = (payload.db as unknown as { collections: Record<string, { updateOne: (f: object, u: object) => Promise<unknown> }> }).collections
+    await models['position-grants']!.updateOne({ _id: old }, { $set: { endsAt: new Date(Date.now() - DAY) } })
+    await payload.create({ collection: 'position-grants' as never, data: { ...base(), scopeId: 'p-8' } as never, req })
+    expect(await status0(old)).toBe('expired')
+  })
+
+  /** Three active grants whose end has passed. */
+  const ended = async () => {
+    const models = (payload.db as unknown as { collections: Record<string, { updateOne: (f: object, u: object) => Promise<unknown> }> }).collections
+    const ids: string[] = []
+    for (const scopeId of ['p-1', 'p-2', 'p-3']) {
+      const { id } = await live({ ...base(), scopeId })
+      await models['position-grants']!.updateOne({ _id: id }, { $set: { endsAt: new Date(Date.now() - DAY) } })
+      ids.push(id)
+    }
+    log.length = 0
+    return ids
+  }
+  /** Runs `work` while a host hook loses the transaction on the second grant to be expired. */
+  const losingSecondExpiry = async (work: () => Promise<void>) => {
+    const hooks = grantsConfig().hooks
+    const was = hooks.afterRead
+    let seenExpired = 0
+    hooks.afterRead = [
+      async ({ doc, req }: { doc: Doc; req: Req }) => {
+        if (doc.status === 'expired' && ++seenExpired === 2) await swallow(req)
+        return doc
+      },
+    ]
+    try {
+      await work()
+    } finally {
+      hooks.afterRead = was
+    }
+  }
+
+  it('stops the sweep when an expiry loses the caller’s transaction', async () => {
+    await ended()
+    const was = await rows()
+    // A job's request has no signed-in user. `callers()` signs in the holder, who can't expire their own grant.
+    const req = await createLocalReq({}, payload)
+    await initTransaction(req)
+    await payload.update({ collection: 'users', id: alice.id, data: { level: 'joined' } as never, req })
+    await losingSecondExpiry(async () => {
+      expect(await thrown(expireGrants(payload, { req }))).toEqual(LOST)
+    })
+    // The first expiry is rolled back with it and the third is never tried. Only the first had run its hook.
+    expect(await rows()).toBe(was)
+    expect(await level()).toBe('member')
+    expect(log.filter((x) => x === 'after:expire')).toHaveLength(1)
+  })
+
+  it('carries the sweep on past a lost transaction when each expiry has its own', async () => {
+    const ids = await ended()
+    await losingSecondExpiry(async () => {
+      expect(await expireGrants(payload)).toBe(2)
+    })
+    expect((await Promise.all(ids.map(status0))).sort()).toEqual(['active', 'expired', 'expired'])
+    expect(((await history()) as unknown as { event: string }[]).filter((h) => h.event === 'expire')).toHaveLength(2)
+    expect(log.filter((x) => x === 'after:expire')).toHaveLength(2)
+  })
+
+  /** Stands for anything a hook sends outside the database. */
+  const outbox = () => {
+    const sent: string[] = []
+    answers.afterAccept = (e) => void sent.push(`accepted ${e.grant.scopeId}`)
+    answers.afterRevoke = (e) => void sent.push(`declined ${e.grant.scopeId}`)
+    return sent
+  }
+
+  it('runs no after hook for a batch with a veto on a later grant', async () => {
+    const [a, b] = await two()
+    const sent = outbox()
+    answers.refuse = (x) => ((x as unknown as { grant: { scopeId: string } }).grant.scopeId === 'p-2' ? 'No.' : null)
+    expect(await thrown(answerAs(alice, { accept: [a, b] }))).toEqual(FORBIDDEN)
+    const req = await callers()
+    expect(await thrown(answerGrants(payload, as(alice), { accept: [a, b] }, { req }))).toEqual(FORBIDDEN)
+    expect(sent).toEqual([])
+  })
+
+  it('runs no after hook when a later grant fails validation or its write', async () => {
+    const [a, b] = await two()
+    const c = await make1({ scopeId: 'p-3' })
+    const sent = outbox()
+    const models = (payload.db as unknown as { collections: Record<string, { updateOne: (f: object, u: object) => Promise<unknown> }> }).collections
+    // Notes longer than the field allows, put there directly, so the second update fails Payload's own validation.
+    await models['position-grants']!.updateOne({ _id: b }, { $set: { notes: 'x'.repeat(2001) } })
+    expect((await thrown(answerAs(alice, { accept: [a, b] })))?.status).toBe(400)
+    expect((await thrown(answerAs(alice, { accept: [a], decline: [b] })))?.status).toBe(400)
+    expect((await thrown(answerAs(alice, { decline: [a, b] })))?.status).toBe(400)
+    expect(sent).toEqual([])
+
+    const update = payload.db.updateOne.bind(payload.db)
+    for (const answer of [{ accept: [a, c] }, { accept: [a], decline: [c] }, { decline: [a, c] }]) {
+      let written = 0
+      const spy = vi.spyOn(payload.db, 'updateOne').mockImplementation(async (args) => {
+        if (args.collection === 'position-grants' && (args.data as { status?: string }).status && ++written === 2) throw new Error('write down')
+        return update(args)
+      })
+      try {
+        expect(await refused(answerAs(alice, answer))).toBe('write down')
+      } finally {
+        spy.mockRestore()
+      }
+    }
+    expect(sent).toEqual([])
+    expect([await status0(a), await status0(c)]).toEqual(['pending', 'pending'])
+  })
+
+  it('runs no after hook when the commit fails', async () => {
+    const [a, b] = await two()
+    const was = await rows()
+    const sent = outbox()
+    const spy = vi.spyOn(payload.db, 'commitTransaction').mockImplementationOnce(async () => {
+      throw new Error('commit down')
+    })
+    try {
+      expect(await refused(answerAs(alice, { accept: [a], decline: [b] }))).toBe('commit down')
+    } finally {
+      spy.mockRestore()
+    }
+    expect(sent).toEqual([])
+    expect(await rows()).toBe(was)
+  })
+
+  it('runs each after hook once, in order, after its own commit', async () => {
+    const [a, b] = await two()
+    const c = await make1({ scopeId: 'p-3' })
+    const seenThen: string[] = []
+    const look = async (e: AuditEvent) => {
+      // Read with no request, so this sees only what is committed.
+      seenThen.push(`${e.grant.scopeId} ${await status0(a)} ${await status0(b)} ${await status0(c)} ${String(await e.req.transactionID)}`)
+    }
+    answers.afterAccept = look
+    answers.afterRevoke = look
+    await answerAs(alice, { accept: [a, b], decline: [c] })
+    expect(seenThen).toEqual(['p-1', 'p-2', 'p-3'].map((s) => `${s} active active revoked undefined`))
+  })
+
+  it('keeps a committed answer when an after hook throws', async () => {
+    const [a, b] = await two()
+    answers.afterAccept = () => {
+      throw null
+    }
+    expect(await answerAs(alice, { accept: [a, b] })).toEqual({ accepted: [a, b], declined: [] })
+    expect([await status0(a), await status0(b)]).toEqual(['active', 'active'])
+  })
+
+  it('joins the caller’s transaction, and leaves the commit to the caller', async () => {
+    const [a, b] = await two()
+    const was = await rows()
+    const run = async () => {
+      const req = await callers()
+      const id = req.transactionID
+      await answerGrants(payload, as(alice), { accept: [a], decline: [b] }, { req })
+      expect(req.transactionID).toBe(id)
+      return req
+    }
+    await killTransaction(await run())
+    expect(await rows()).toBe(was)
+    expect(await level()).toBe('member')
+    await commitTransaction(await run())
+    expect([await status0(a), await status0(b), await level()]).toEqual(['active', 'revoked', 'joined'])
+  })
+
+  it('rolls the caller’s own writes back when it refuses', async () => {
+    const [a] = await two()
+    const [theirs] = await two(other)
+    const cases = [
+      { answer: { accept: [a] }, veto: true },
+      { answer: { accept: [theirs] }, veto: false },
+      { answer: { accept: [a], decline: [a] }, veto: false },
+    ]
+    for (const { answer, veto } of cases) {
+      if (veto) answers.refuse = () => 'No.'
+      else delete answers.refuse
+      const req = await callers()
+      expect(await thrown(answerGrants(payload, as(alice), answer, { req }))).toBeTruthy()
+      expect(req.transactionID).toBeUndefined()
+      await commitTransaction(req)
+      expect(await level()).toBe('member')
+    }
+    expect(await status0(a)).toBe('pending')
+  })
+
+  it('refuses an id in both lists, bad input and very long lists, and does nothing with an empty one', async () => {
+    const [a] = await two()
+    const was = await rows()
+    const many = Array.from({ length: MAX_ANSWERS + 1 }, (_, i) => `id-${i}`)
+    expect(await thrown(answerAs(alice, { accept: [a], decline: [a] }))).toEqual({ status: 400, message: 'A grant can’t be both accepted and declined.' })
+    for (const long of [{ accept: many }, { decline: many }, { accept: many.slice(0, 60), decline: many.slice(60) }, { accept: new Array(5_000_000).fill(a) }])
+      expect(await thrown(answerAs(alice, long))).toEqual({ status: 400, message: `Answer at most ${MAX_ANSWERS} grants at a time.` })
+    for (const junk of [a, null, {}, [null], [''], [{ id: a }], [Number.NaN], ['x'.repeat(201)], new Array(2)])
+      expect((await thrown(answerAs(alice, { accept: junk as never })))?.status).toBe(400)
+    const req = await createLocalReq({ user: as(alice) }, payload)
+    for (const empty of [{}, { accept: [], decline: [] }, undefined])
+      expect(await answerGrants(payload, as(alice), empty as never, { req })).toEqual({ accepted: [], declined: [] })
+    expect(req.transactionID).toBeUndefined()
+    expect(await rows()).toBe(was)
+  })
+
+  it('takes the most it allows in one call, and lists no more than that', async () => {
+    const ids: string[] = []
+    for (let i = 0; i <= MAX_ANSWERS; i++) ids.push(await make1({ scopeId: `p-${i}` }))
+    expect((await pendingOf(payload, as(alice))).map((g) => g.id)).toEqual(ids.slice(0, MAX_ANSWERS))
+    await answerAs(alice, { accept: ids.slice(0, MAX_ANSWERS) })
+    expect(await positionsOf(payload, as(alice))).toHaveLength(MAX_ANSWERS)
+    expect((await pendingOf(payload, as(alice))).map((g) => g.id)).toEqual([ids[MAX_ANSWERS]])
+  }, 120_000)
+
+  it('lets a revoke that lands first stand, and saves nothing else', async () => {
+    const [a, b] = await two()
+    await revoke(b)
+    let was = await rows()
+    expect(await thrown(answerAs(alice, { accept: [a, b] }))).toEqual(FORBIDDEN)
+    expect(await rows()).toBe(was)
+
+    // The revoke lands in the middle of the answer: after its check for pending grants, before it reaches that one.
+    const c = await make1({ scopeId: 'p-3' })
+    answers.beforeAccept = async () => {
+      delete answers.beforeAccept
+      await revoke(c)
+      was = await rows()
+    }
+    expect((await thrown(answerAs(alice, { accept: [a, c] })))?.status).toBe(403)
+    expect(await rows()).toBe(was)
+    expect([await status0(a), await status0(c)]).toEqual(['pending', 'revoked'])
+  })
+
+  it('never leaves half an answer or an undone revoke when the two run at once', async () => {
+    for (let round = 0; round < 5; round++) {
+      const a = await make1({ scopeId: `r-${round}-a` })
+      const b = await make1({ scopeId: `r-${round}-b` })
+      const [answered, revoked] = await Promise.allSettled([answerAs(alice, { accept: [a, b] }), revoke(b)])
+      for (const r of [answered, revoked]) if (r.status === 'rejected') expect((r.reason as { status?: number }).status).toBe(403)
+      expect(answered.status === 'fulfilled' || revoked.status === 'fulfilled').toBe(true)
+      if (revoked.status === 'fulfilled') expect(await status0(b)).toBe('revoked')
+      expect(await status0(a)).toBe(answered.status === 'fulfilled' ? 'active' : 'pending')
+    }
+  })
+
+  it('refuses without a transaction, even when single changes are allowed without one', async () => {
+    const config = await buildConfig({
+      secret: 'test-secret-not-for-production',
+      telemetry: false,
+      typescript: { autoGenerate: false },
+      db: mongooseAdapter({ url: mongo.getUri('batchnotx'), transactionOptions: false }),
+      collections: [{ slug: 'users', auth: true, fields: [] }],
+      plugins: [positions({ positionTypes: [{ value: 'steward', unscoped: true }], scopeKinds: [], refuseGrant: false, allowWithoutTransactions: true })],
+    })
+    try {
+      const p = await getPayload({ config, key: 'batchnotx' })
+      await settle(p)
+      const u = (await p.create({ collection: 'users', data: { email: 'n@example.com', password: PW } as never })) as unknown as U
+      const g = (await p.create({ collection: 'position-grants' as never, data: { holder: u.id, position: 'steward' } as never })) as never as G
+      await marker(answerAs(u, { accept: [g.id] }, p))
+      expect((await pendingOf(p, as(u))).map((x) => x.id)).toEqual([g.id])
+    } finally {
+      await close(config, 'batchnotx')
+    }
   })
 })

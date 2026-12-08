@@ -47,7 +47,7 @@ export type HelperOptions = {
  * users collection the plugin was set up with, so an id from another collection can't match. A bare id is taken as a
  * users id. A document with no collection is not accepted.
  */
-function holderOf(p: Payload, user: unknown): string | number | null {
+export function holderOf(p: Payload, user: unknown): string | number | null {
   if (user && typeof user === 'object') {
     const slug = (p.config.custom as { positionsUsers?: string } | undefined)?.positionsUsers ?? 'users'
     if ((user as { collection?: unknown }).collection !== slug) return null
@@ -71,16 +71,46 @@ async function liveGrants(payload: PayloadLike, user: unknown, options: HelperOp
   return (found.docs as unknown as PositionGrant[]).filter((g) => inForce(g, at))
 }
 
+const held = (g: PositionGrant): HeldPosition => ({
+  id: g.id as string | number,
+  position: g.position,
+  scope: g.scopeKind && g.scopeId ? { kind: g.scopeKind, id: g.scopeId } : null,
+  startsAt: g.startsAt ?? null,
+  endsAt: g.endsAt ?? null,
+})
+
 /** The positions a user holds right now (or at `at`), with their scopes. Throws if the grants can't be read. */
 export async function positionsOf(payload: PayloadLike, user: unknown, options: HelperOptions = {}): Promise<HeldPosition[]> {
   const grants = await liveGrants(payload, user, options)
-  return grants.map((g) => ({
-    id: g.id as string | number,
-    position: g.position,
-    scope: g.scopeKind && g.scopeId ? { kind: g.scopeKind, id: g.scopeId } : null,
-    startsAt: g.startsAt ?? null,
-    endsAt: g.endsAt ?? null,
-  }))
+  return grants.map(held)
+}
+
+/** The most pending grants `pendingOf` lists, and the most ids one `answerGrants` call takes. */
+export const MAX_ANSWERS = 100
+
+/**
+ * The grants waiting for a user to accept or decline, oldest first, at most `MAX_ANSWERS` of them. A grant whose end
+ * date has passed is left out, because it can no longer be accepted. Takes the same users as `positionsOf`; no user
+ * gives an empty list. It reads past access rules, so pass only the person who is asking. Throws if the grants can't be
+ * read.
+ */
+export async function pendingOf(payload: PayloadLike, user: unknown, options: HelperOptions = {}): Promise<HeldPosition[]> {
+  const p = payloadOf(payload)
+  const holder = holderOf(p, user)
+  if (holder === null) return []
+  const at = (options.at ?? new Date()).toISOString()
+  const found = await p.find({
+    collection: GRANTS as never,
+    where: { and: [{ holder: { equals: holder } }, { status: { equals: 'pending' } }, { or: [{ endsAt: { exists: false } }, { endsAt: { greater_than: at } }] }] },
+    sort: 'createdAt',
+    limit: MAX_ANSWERS,
+    // No page count, for the same reason as the duplicate check: two queries can race to start a transaction.
+    pagination: false,
+    depth: 0,
+    overrideAccess: true,
+    req: options.req,
+  })
+  return (found.docs as unknown as PositionGrant[]).map(held)
 }
 
 /**
