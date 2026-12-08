@@ -103,6 +103,24 @@ const same = (a: unknown, b: unknown) => a !== null && a !== undefined && b !== 
 /** Only the plugin's own code may add a history row. */
 const writingHistory = new AsyncLocalStorage<true>()
 
+type AfterHook = () => Promise<void>
+/** After hooks waiting on a batch. Only changes made in the batch's own transaction wait. */
+const held = new AsyncLocalStorage<{ req: PayloadRequest; transaction: unknown; waiting: AfterHook[]; open: boolean }>()
+
+/**
+ * Runs `work` and keeps back the `after` audit hooks its changes would have run, handing them to the caller to run once
+ * the batch is safe. If `work` throws they are dropped, so nothing is announced for a change that is undone.
+ */
+export async function holdAfterHooks(req: PayloadRequest, transaction: unknown, work: () => Promise<void>): Promise<AfterHook[]> {
+  const store = { req, transaction, waiting: [] as AfterHook[], open: true }
+  try {
+    await held.run(store, work)
+    return store.waiting
+  } finally {
+    store.open = false
+  }
+}
+
 /** Only an exact `true` passes. A throw, a rejection or any other answer is a no. */
 async function exactlyTrue(check: () => unknown): Promise<boolean> {
   try {
@@ -258,14 +276,20 @@ export function positionCollections(opts: Required<Pick<PositionsOptions, 'users
     return { and: [a, b] }
   }
 
-  const run = async (name: keyof NonNullable<PositionsOptions['audit']>, event: AuditEvent, mustPass: boolean) => {
+  const run = async (name: keyof NonNullable<PositionsOptions['audit']>, event: AuditEvent, mustPass: boolean): Promise<void> => {
     const hook: AuditHook | undefined = opts.audit?.[name]
     if (!hook) return
+    // `mustPass` marks a `before` hook. An `after` hook of a batch waits until the whole batch has gone through.
+    const batch = mustPass ? undefined : held.getStore()
+    if (batch?.open && (await event.req.transactionID) === batch.transaction) {
+      batch.waiting.push(() => run(name, event, false))
+      return
+    }
     try {
       await hook(event)
     } catch (error) {
       if (mustPass) throw refuse('This change can’t be recorded right now, so it wasn’t made.')
-      event.req.payload.logger.error(`positions: the ${event.event} audit hook failed: ${(error as Error).message}`)
+      event.req.payload.logger.error(`positions: the ${event.event} audit hook failed: ${(error as Error | null)?.message ?? String(error)}`)
     }
   }
 
@@ -328,6 +352,9 @@ export function positionCollections(opts: Required<Pick<PositionsOptions, 'users
    */
   const claimHook: CollectionBeforeChangeHook = Object.assign(
     async ({ data, originalDoc, operation, req }: Parameters<CollectionBeforeChangeHook>[0]) => {
+      // In a batch, a hook that has lost the transaction must not leave this row to be written on its own.
+      const batch = held.getStore()
+      if (batch?.open && req === batch.req && (await req.transactionID) !== batch.transaction) throw new Forbidden(req.t)
       if (operation === 'update' && originalDoc) await claim(req, originalDoc.id)
       return data
     },

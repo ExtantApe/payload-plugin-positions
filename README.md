@@ -2,7 +2,7 @@
 
 Positions for Payload: scoped, dated grants people hold on a site, an organization or a project, with host-defined types, grant rules and an audit trail.
 
-**Status:** early, 0.x. 0.2.2 is the latest release. Releases go to npm as `@extantape/payload-plugin-positions`. The 146 tests run against a real Payload with an in-memory MongoDB. It hasn't been tried in a real app, and the admin screens haven't been looked at in a browser.
+**Status:** early, 0.x. 0.2.2 is the latest release. Releases go to npm as `@extantape/payload-plugin-positions`. The 152 tests run against a real Payload with an in-memory MongoDB. It hasn't been tried in a real app, and the admin screens haven't been looked at in a browser.
 
 ## Agreed scope
 
@@ -100,17 +100,21 @@ await answerGrants(payload, req.user, { accept: [first, second], decline: [third
 
 `pendingOf` lists the grants waiting for that person, oldest first. A grant past its end date is left out. It takes the same users as `positionsOf` and gives an empty list for none. Like the other helpers it reads past access rules, so pass the person who is asking. `req` and `at` work as they do there.
 
-`answerGrants` accepts and declines in one database transaction. Each answer is the same update a single accept or decline makes, as that user and with access rules on, so the veto, audit hooks and history work as usual. Declining sets the grant to `revoked` and gives nothing.
+`answerGrants` accepts and declines in one database transaction. Each answer is the same update a single accept or decline makes, as that user and with access rules on, so the veto, audit hooks and history apply (the `after` hooks wait, see below). Declining sets the grant to `revoked` and gives nothing.
 
 - **All or nothing.** One veto or failure undoes every answer and throws what a single accept would throw. A vetoed holder gets the standard Forbidden.
 - **Only your own pending grants.** Another person's id, an unknown one and one already answered or revoked all get Forbidden, even from someone who may revoke it.
-- **A real user is required.** `user` is the signed-in user, with its `collection`. A bare id or no user is refused, and so is a `req` signed in as someone else. This never runs as server code. Never call it for someone who didn't ask.
+- **A signed-in request is required.** Pass `req`, and pass its `req.user` as `user`. The object you pass as `user` never signs anyone in: a bare id, no user, no `req`, a `req` with nobody signed in and a `req` signed in as someone else are all refused. Where you have a signed-in user and no request, such as after `payload.auth`, make one with `createLocalReq({ user }, payload)`. Never call it for someone who didn't ask.
 - **Bounds.** At most `MAX_ANSWERS` (100) ids in a call, and `pendingOf` lists at most that many; answer them and ask again. An id in both lists is refused. Empty lists do nothing.
 - **Transactions.** It needs one, even with `allowWithoutTransactions`.
 
 **Joining your own transaction.** Pass a `req` that already has one (Payload's `initTransaction`) and `answerGrants` writes inside it without committing, so you can save the answers together with your own changes, such as accepting an invitation. You commit. If `answerGrants` throws for any reason, it has already rolled your transaction back, your own writes included. Let the error through and write nothing more with that `req`, or the later writes are saved on their own.
 
-**Audit hooks run before the commit.** An `after` hook for one grant has already run when a later grant fails and the whole answer is undone. Writes it made with `e.req` are undone too. Anything it sent outside the database, such as an email, is not.
+**`after` hooks wait for the whole answer.** `afterAccept` and `afterRevoke` run only once every grant has gone through. A veto, a validation error, a failed write or a failing `before` hook on any grant means none of them runs, so an email sent from one can't announce an answer that was undone.
+
+- When `answerGrants` makes its own transaction, they run after the commit, and a failed commit runs none. Writes they make with `e.req` are saved on their own.
+- When it joins yours, they run before it returns, inside your transaction, because it can't tell when you commit. If a later write of yours or your commit fails, they have already run.
+- `before` hooks run as each grant is reached, so earlier ones have run when a later grant is refused. Don't send anything from them. The same goes for your own collection hooks on the grants, `afterChange` included: only the plugin's `audit` hooks wait.
 
 **A revoke at the same moment.** A revoke that reaches a grant first stands, and the whole answer is refused. If the answer reached it first, the revoke gets "This grant was just changed. Check it and try again." and has to be run again. With several grants, each one is held until the whole answer commits.
 

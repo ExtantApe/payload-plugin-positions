@@ -1,5 +1,6 @@
 import { APIError, commitTransaction, createLocalReq, Forbidden, initTransaction, killTransaction, type Payload, type PayloadRequest } from 'payload'
 
+import { holdAfterHooks } from './collection.js'
 import { holderOf, MAX_ANSWERS } from './helpers.js'
 import { GRANTS, type PayloadLike } from './types.js'
 
@@ -32,26 +33,33 @@ function idsIn(value: unknown): (string | number)[] {
 /**
  * A holder accepts and declines several of their own pending grants in one transaction. Each one is the same update a
  * single accept or decline makes, as that user and with access rules on, so the veto, the audit hooks and the history
- * apply unchanged. Any refusal or failure undoes them all and throws what the single update threw.
+ * apply. Any refusal or failure undoes them all and throws what the single update threw.
  *
- * `user` must be the signed-in person (`req.user`): a bare id or no user is refused, so this never acts as server code.
- * Pass `req` to join its transaction, which the caller then commits. A throw rolls that transaction back, the caller's
- * own writes included, so let the error through and write nothing more with that request.
+ * The `after` audit hooks wait until every answer has gone through, and don't run if one is refused or fails. When this
+ * call made the transaction they run after its commit. When it joined the caller's, they run before this returns, inside
+ * that transaction.
+ *
+ * `req` must be signed in, and `user` must be that same person (`req.user`). The object passed as `user` never signs
+ * anyone in, so a bare id, no user or a `req` with nobody on it is refused. A `req` that already has a transaction is
+ * joined, and the caller commits it. A throw rolls that transaction back, the caller's own writes included, so let the
+ * error through and write nothing more with that request.
  */
 export async function answerGrants(
   payload: PayloadLike,
   user: unknown,
   answers: GrantAnswers,
-  options: { req?: PayloadRequest } = {},
+  options: { req: PayloadRequest },
 ): Promise<AnsweredGrants> {
   const p = ('payload' in payload ? payload.payload : payload) as Payload
-  const req = options.req ?? (await createLocalReq({}, p))
-  const signedInAs = req.user
+  // A caller without types may give no `req`. The stand-in has nobody signed in, so it is refused below.
+  const req = options?.req ?? (await createLocalReq({}, p))
+  let afterCommit: (() => Promise<void>)[] = []
+  let answered: AnsweredGrants
   try {
     const me = user && typeof user === 'object' ? holderOf(p, user) : null
     if (me === null) throw new Forbidden(req.t)
-    // A request signed in as someone else can't answer for this holder.
-    if (req.user && String(holderOf(p, req.user)) !== String(me)) throw new Forbidden(req.t)
+    // Who is answering comes from the request. Nobody signed in, or someone else, can't answer for this holder.
+    if (!req.user || String(holderOf(p, req.user)) !== String(me)) throw new Forbidden(req.t)
 
     const accept = idsIn(answers?.accept)
     const decline = idsIn(answers?.decline)
@@ -64,7 +72,11 @@ export async function answerGrants(
     const transaction = await req.transactionID
     // All or nothing needs a transaction, so `allowWithoutTransactions` doesn't open this up.
     if (!transaction) throw new APIError('This can’t be done right now.', 403, { refusal: 'transactions-required' }, true)
-    if (!req.user) req.user = user as PayloadRequest['user']
+    // A hook of the host's that fails a database call and carries on takes the transaction with it. Stop there, so
+    // nothing more is saved one by one outside it.
+    const stillOpen = async () => {
+      if ((await req.transactionID) !== transaction) throw new Forbidden(req.t)
+    }
 
     // Only the person's own pending grants. Someone who may revoke could otherwise "decline" another person's here.
     // Another person's id, an unknown one and one already answered or revoked all get the same answer.
@@ -81,20 +93,30 @@ export async function answerGrants(
     if (!all.every((id) => found.has(String(id)))) throw new Forbidden(req.t)
 
     // Accepts go first, so a veto stops the call before any decline has run its hooks.
-    for (const [ids, status] of [[accept, 'active'], [decline, 'revoked']] as const) {
-      for (const id of ids) {
-        await p.update({ collection: GRANTS as never, id: id as never, data: { status } as never, depth: 0, overrideAccess: false, req })
-        // A hook of the host's that fails a database call and carries on takes the transaction with it. Stop there,
-        // so the rest isn't saved one by one outside it.
-        if ((await req.transactionID) !== transaction) throw new Forbidden(req.t)
+    const waiting = await holdAfterHooks(req, transaction, async () => {
+      for (const [ids, status] of [[accept, 'active'], [decline, 'revoked']] as const) {
+        for (const id of ids) {
+          await p.update({ collection: GRANTS as never, id: id as never, data: { status } as never, depth: 0, overrideAccess: false, req })
+          await stillOpen()
+        }
+      }
+    })
+    if (started) {
+      await commitTransaction(req)
+      afterCommit = waiting
+    } else {
+      // The caller commits, and there is no telling when, so these run now.
+      for (const hook of waiting) {
+        await hook()
+        await stillOpen()
       }
     }
-    if (started) await commitTransaction(req)
-    return { accepted: accept, declined: decline }
+    answered = { accepted: accept, declined: decline }
   } catch (error) {
     await killTransaction(req)
     throw error
-  } finally {
-    req.user = signedInAs
   }
+  // Outside the `try`: the answers are saved, and nothing here can turn that into a refusal.
+  for (const hook of afterCommit) await hook()
+  return answered
 }

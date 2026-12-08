@@ -16,7 +16,7 @@ const PW = 'correct-horse-battery'
 let payload: Payload
 let mongo: MongoMemoryReplSet
 const log: string[] = []
-const answers: { canGrant?: () => unknown; refuse?: (a?: never) => unknown; beforeGrant?: () => void; beforeAccept?: () => unknown; afterAccept?: (e: AuditEvent) => unknown } = {}
+const answers: { canGrant?: () => unknown; refuse?: (a?: never) => unknown; beforeGrant?: () => void; beforeAccept?: (e: AuditEvent) => unknown; afterAccept?: (e: AuditEvent) => unknown; afterRevoke?: (e: AuditEvent) => unknown } = {}
 const accepts: string[] = []
 const seen: { grant?: unknown[]; revoke?: unknown[] } = {}
 const DAY = 86_400_000
@@ -132,13 +132,16 @@ beforeAll(async () => {
           },
           afterGrant: record,
           beforeRevoke: record,
-          afterRevoke: record,
+          afterRevoke: async (e) => {
+            await answers.afterRevoke?.(e)
+            record(e)
+          },
           beforeExpire: record,
           afterExpire: record,
           beforePause: record,
           afterPause: record,
           beforeAccept: async (e) => {
-            if (answers.beforeAccept) await answers.beforeAccept()
+            if (answers.beforeAccept) await answers.beforeAccept(e)
             accepts.push(`${e.phase}:${e.event}`)
           },
           afterAccept: async (e) => {
@@ -2404,6 +2407,9 @@ describe('updates stay inside what the person can read', () => {
 
 describe('answering several grants at once', () => {
   type G = { id: string }
+  /** The call a signed-in person makes: their own request, and the user on it. */
+  const answerAs = async (user: U, answer: Parameters<typeof answerGrants>[2], p: Payload = payload) =>
+    answerGrants(p, as(user), answer, { req: await createLocalReq({ user: as(user) }, p) })
   const make1 = async (data: Record<string, unknown> = {}) => ((await grant({ ...base(), ...data })) as never as G).id
   const two = async (holder: U = alice) => {
     const a = await make1({ holder: holder.id })
@@ -2445,7 +2451,7 @@ describe('answering several grants at once', () => {
 
   it('accepts and declines together, with the same hooks and history as one at a time', async () => {
     const [a, b] = await two()
-    expect(await answerGrants(payload, as(alice), { accept: [a, a], decline: [b] })).toEqual({ accepted: [a], declined: [b] })
+    expect(await answerAs(alice, { accept: [a, a], decline: [b] })).toEqual({ accepted: [a], declined: [b] })
     expect([await status0(a), await status0(b)]).toEqual(['active', 'revoked'])
     expect(accepts).toEqual(['before:accept', 'after:accept'])
     expect(log).toEqual(['before:revoke', 'after:revoke'])
@@ -2461,7 +2467,7 @@ describe('answering several grants at once', () => {
       asked += 1
       return 'No.'
     }
-    await answerGrants(payload, as(alice), { decline: [a, b] })
+    await answerAs(alice, { decline: [a, b] })
     expect(asked).toBe(0)
     expect(accepts).toEqual([])
     expect(await positionsOf(payload, as(alice))).toEqual([])
@@ -2475,11 +2481,11 @@ describe('answering several grants at once', () => {
     log.length = 0
     const was = await rows()
     for (const answer of [{ accept: [a, theirs] }, { accept: [a], decline: [theirs] }, { decline: [theirs] }])
-      expect(await thrown(answerGrants(payload, as(alice), answer))).toEqual(FORBIDDEN)
-    for (const person of [staff, revoker]) expect(await thrown(answerGrants(payload, as(person), { decline: [a] }))).toEqual(FORBIDDEN)
-    expect(await thrown(answerGrants(payload, as(staff), { accept: [mine], decline: [a] }))).toEqual(FORBIDDEN)
+      expect(await thrown(answerAs(alice, answer))).toEqual(FORBIDDEN)
+    for (const person of [staff, revoker]) expect(await thrown(answerAs(person, { decline: [a] }))).toEqual(FORBIDDEN)
+    expect(await thrown(answerAs(staff, { accept: [mine], decline: [a] }))).toEqual(FORBIDDEN)
     for (const unknown of ['0123456789abcdef01234567', 'not-an-id', 42])
-      expect(await thrown(answerGrants(payload, as(alice), { accept: [a, unknown] }))).toEqual(FORBIDDEN)
+      expect(await thrown(answerAs(alice, { accept: [a, unknown] }))).toEqual(FORBIDDEN)
     expect(await rows()).toBe(was)
     expect([log, accepts]).toEqual([[], []])
   })
@@ -2488,18 +2494,28 @@ describe('answering several grants at once', () => {
     const [a, b] = await two()
     const was = await rows()
     for (const nobody of [null, undefined, '', alice.id, {}, { id: alice.id }, { collection: 'users' }, { id: alice.id, collection: 'elsewhere' }]) {
-      expect(await thrown(answerGrants(payload, nobody, { accept: [a] }))).toEqual(FORBIDDEN)
-      expect(await thrown(answerGrants(payload, nobody, {}))).toEqual(FORBIDDEN)
+      // Even on the holder's own signed-in request.
+      const signedIn = await createLocalReq({ user: as(alice) }, payload)
+      expect(await thrown(answerGrants(payload, nobody, { accept: [a] }, { req: signedIn }))).toEqual(FORBIDDEN)
+      expect(await thrown(answerGrants(payload, nobody, {}, { req: signedIn }))).toEqual(FORBIDDEN)
     }
     const req = await createLocalReq({ user: as(staff) }, payload)
     expect(await thrown(answerGrants(payload, as(alice), { accept: [a] }, { req }))).toEqual(FORBIDDEN)
     expect(await rows()).toBe(was)
-    // A request with no one signed in runs as the holder, and is handed back as it came.
+  })
+
+  it('takes the holder only from the signed-in request, never from the object passed in', async () => {
+    const [a] = await two()
+    const was = await rows()
+    const untyped = answerGrants as (...args: unknown[]) => Promise<unknown>
+    const named = { collection: 'users', id: alice.id }
+    expect(await thrown(untyped(payload, named, { accept: [a] }))).toEqual(FORBIDDEN)
+    expect(await thrown(untyped(payload, named, { decline: [a] }, {}))).toEqual(FORBIDDEN)
     const bare = await createLocalReq({}, payload)
-    await answerGrants(payload, as(alice), { accept: [b] }, { req: bare })
+    expect(await thrown(untyped(payload, named, { accept: [a] }, { req: bare }))).toEqual(FORBIDDEN)
     expect(bare.user).toBeNull()
-    expect(bare.transactionID).toBeUndefined()
-    expect(((await history()) as unknown as { event: string; by: string }[]).find((h) => h.event === 'accept')?.by).toBe(`users:${alice.id}`)
+    expect(await rows()).toBe(was)
+    expect([log, accepts]).toEqual([[], []])
   })
 
   it('undoes everything on one veto, with the answer a single accept gives', async () => {
@@ -2508,7 +2524,7 @@ describe('answering several grants at once', () => {
     answers.refuse = (x) => ((x as unknown as { grant: { scopeId: string } }).grant.scopeId === 'p-2' ? 'The private reason.' : null)
     const single = await thrown(accept(b, alice))
     const was = await rows()
-    expect(await thrown(answerGrants(payload, as(alice), { accept: [a, b], decline: [c] }))).toEqual(single)
+    expect(await thrown(answerAs(alice, { accept: [a, b], decline: [c] }))).toEqual(single)
     expect(single).toEqual(FORBIDDEN)
     expect(await rows()).toBe(was)
   })
@@ -2520,7 +2536,7 @@ describe('answering several grants at once', () => {
       if (++calls === 2) throw new Error('down')
     }
     let was = await rows()
-    expect(await refused(answerGrants(payload, as(alice), { accept: [a, b] }))).toMatch(/can’t be recorded/)
+    expect(await refused(answerAs(alice, { accept: [a, b] }))).toMatch(/can’t be recorded/)
     expect(await rows()).toBe(was)
     delete answers.beforeAccept
 
@@ -2532,7 +2548,7 @@ describe('answering several grants at once', () => {
       return create(args)
     })
     try {
-      expect(await refused(answerGrants(payload, as(alice), { accept: [a, b] }))).toBe('history down')
+      expect(await refused(answerAs(alice, { accept: [a, b] }))).toBe('history down')
     } finally {
       spy.mockRestore()
     }
@@ -2541,18 +2557,113 @@ describe('answering several grants at once', () => {
     const models = (payload.db as unknown as { collections: Record<string, { updateOne: (f: object, u: object) => Promise<unknown> }> }).collections
     await models['position-grants']!.updateOne({ _id: b }, { $set: { endsAt: new Date(Date.now() - DAY) } })
     was = await rows()
-    expect(await refused(answerGrants(payload, as(alice), { accept: [a, b] }))).toBe('The end date has already passed.')
+    expect(await refused(answerAs(alice, { accept: [a, b] }))).toBe('The end date has already passed.')
     expect(await rows()).toBe(was)
   })
 
   it('stops when a host hook loses the transaction and carries on', async () => {
     const [a, b] = await two()
     const was = await rows()
-    answers.afterAccept = async (e) => {
+    const lose = async (e: AuditEvent) => {
       await e.req.payload.findByID({ collection: 'users', id: '0123456789abcdef01234567', req: e.req }).catch(() => null)
     }
-    expect(await thrown(answerGrants(payload, as(alice), { accept: [a, b] }))).toEqual(FORBIDDEN)
+    answers.beforeAccept = lose
+    expect(await thrown(answerAs(alice, { accept: [a, b] }))).toEqual(FORBIDDEN)
     expect(await rows()).toBe(was)
+    expect(accepts.filter((x) => x.startsWith('after'))).toEqual([])
+    delete answers.beforeAccept
+    // In a caller's transaction the after hooks run before the commit, so one that loses it is refused too.
+    answers.afterAccept = lose
+    const req = await callers()
+    expect(await thrown(answerGrants(payload, as(alice), { accept: [a, b] }, { req }))).toEqual(FORBIDDEN)
+    expect(await rows()).toBe(was)
+    expect(await level()).toBe('member')
+  })
+
+  /** Stands for anything a hook sends outside the database. */
+  const outbox = () => {
+    const sent: string[] = []
+    answers.afterAccept = (e) => void sent.push(`accepted ${e.grant.scopeId}`)
+    answers.afterRevoke = (e) => void sent.push(`declined ${e.grant.scopeId}`)
+    return sent
+  }
+
+  it('runs no after hook for a batch with a veto on a later grant', async () => {
+    const [a, b] = await two()
+    const sent = outbox()
+    answers.refuse = (x) => ((x as unknown as { grant: { scopeId: string } }).grant.scopeId === 'p-2' ? 'No.' : null)
+    expect(await thrown(answerAs(alice, { accept: [a, b] }))).toEqual(FORBIDDEN)
+    const req = await callers()
+    expect(await thrown(answerGrants(payload, as(alice), { accept: [a, b] }, { req }))).toEqual(FORBIDDEN)
+    expect(sent).toEqual([])
+  })
+
+  it('runs no after hook when a later grant fails validation or its write', async () => {
+    const [a, b] = await two()
+    const c = await make1({ scopeId: 'p-3' })
+    const sent = outbox()
+    const models = (payload.db as unknown as { collections: Record<string, { updateOne: (f: object, u: object) => Promise<unknown> }> }).collections
+    // Notes longer than the field allows, put there directly, so the second update fails Payload's own validation.
+    await models['position-grants']!.updateOne({ _id: b }, { $set: { notes: 'x'.repeat(2001) } })
+    expect((await thrown(answerAs(alice, { accept: [a, b] })))?.status).toBe(400)
+    expect((await thrown(answerAs(alice, { accept: [a], decline: [b] })))?.status).toBe(400)
+    expect((await thrown(answerAs(alice, { decline: [a, b] })))?.status).toBe(400)
+    expect(sent).toEqual([])
+
+    const update = payload.db.updateOne.bind(payload.db)
+    for (const answer of [{ accept: [a, c] }, { accept: [a], decline: [c] }, { decline: [a, c] }]) {
+      let written = 0
+      const spy = vi.spyOn(payload.db, 'updateOne').mockImplementation(async (args) => {
+        if (args.collection === 'position-grants' && (args.data as { status?: string }).status && ++written === 2) throw new Error('write down')
+        return update(args)
+      })
+      try {
+        expect(await refused(answerAs(alice, answer))).toBe('write down')
+      } finally {
+        spy.mockRestore()
+      }
+    }
+    expect(sent).toEqual([])
+    expect([await status0(a), await status0(c)]).toEqual(['pending', 'pending'])
+  })
+
+  it('runs no after hook when the commit fails', async () => {
+    const [a, b] = await two()
+    const was = await rows()
+    const sent = outbox()
+    const spy = vi.spyOn(payload.db, 'commitTransaction').mockImplementationOnce(async () => {
+      throw new Error('commit down')
+    })
+    try {
+      expect(await refused(answerAs(alice, { accept: [a], decline: [b] }))).toBe('commit down')
+    } finally {
+      spy.mockRestore()
+    }
+    expect(sent).toEqual([])
+    expect(await rows()).toBe(was)
+  })
+
+  it('runs each after hook once, in order, after its own commit', async () => {
+    const [a, b] = await two()
+    const c = await make1({ scopeId: 'p-3' })
+    const seenThen: string[] = []
+    const look = async (e: AuditEvent) => {
+      // Read with no request, so this sees only what is committed.
+      seenThen.push(`${e.grant.scopeId} ${await status0(a)} ${await status0(b)} ${await status0(c)} ${String(await e.req.transactionID)}`)
+    }
+    answers.afterAccept = look
+    answers.afterRevoke = look
+    await answerAs(alice, { accept: [a, b], decline: [c] })
+    expect(seenThen).toEqual(['p-1', 'p-2', 'p-3'].map((s) => `${s} active active revoked undefined`))
+  })
+
+  it('keeps a committed answer when an after hook throws', async () => {
+    const [a, b] = await two()
+    answers.afterAccept = () => {
+      throw null
+    }
+    expect(await answerAs(alice, { accept: [a, b] })).toEqual({ accepted: [a, b], declined: [] })
+    expect([await status0(a), await status0(b)]).toEqual(['active', 'active'])
   })
 
   it('joins the caller’s transaction, and leaves the commit to the caller', async () => {
@@ -2596,11 +2707,11 @@ describe('answering several grants at once', () => {
     const [a] = await two()
     const was = await rows()
     const many = Array.from({ length: MAX_ANSWERS + 1 }, (_, i) => `id-${i}`)
-    expect(await thrown(answerGrants(payload, as(alice), { accept: [a], decline: [a] }))).toEqual({ status: 400, message: 'A grant can’t be both accepted and declined.' })
+    expect(await thrown(answerAs(alice, { accept: [a], decline: [a] }))).toEqual({ status: 400, message: 'A grant can’t be both accepted and declined.' })
     for (const long of [{ accept: many }, { decline: many }, { accept: many.slice(0, 60), decline: many.slice(60) }, { accept: new Array(5_000_000).fill(a) }])
-      expect(await thrown(answerGrants(payload, as(alice), long))).toEqual({ status: 400, message: `Answer at most ${MAX_ANSWERS} grants at a time.` })
+      expect(await thrown(answerAs(alice, long))).toEqual({ status: 400, message: `Answer at most ${MAX_ANSWERS} grants at a time.` })
     for (const junk of [a, null, {}, [null], [''], [{ id: a }], [Number.NaN], ['x'.repeat(201)], new Array(2)])
-      expect((await thrown(answerGrants(payload, as(alice), { accept: junk as never })))?.status).toBe(400)
+      expect((await thrown(answerAs(alice, { accept: junk as never })))?.status).toBe(400)
     const req = await createLocalReq({ user: as(alice) }, payload)
     for (const empty of [{}, { accept: [], decline: [] }, undefined])
       expect(await answerGrants(payload, as(alice), empty as never, { req })).toEqual({ accepted: [], declined: [] })
@@ -2612,7 +2723,7 @@ describe('answering several grants at once', () => {
     const ids: string[] = []
     for (let i = 0; i <= MAX_ANSWERS; i++) ids.push(await make1({ scopeId: `p-${i}` }))
     expect((await pendingOf(payload, as(alice))).map((g) => g.id)).toEqual(ids.slice(0, MAX_ANSWERS))
-    await answerGrants(payload, as(alice), { accept: ids.slice(0, MAX_ANSWERS) })
+    await answerAs(alice, { accept: ids.slice(0, MAX_ANSWERS) })
     expect(await positionsOf(payload, as(alice))).toHaveLength(MAX_ANSWERS)
     expect((await pendingOf(payload, as(alice))).map((g) => g.id)).toEqual([ids[MAX_ANSWERS]])
   }, 120_000)
@@ -2621,7 +2732,7 @@ describe('answering several grants at once', () => {
     const [a, b] = await two()
     await revoke(b)
     let was = await rows()
-    expect(await thrown(answerGrants(payload, as(alice), { accept: [a, b] }))).toEqual(FORBIDDEN)
+    expect(await thrown(answerAs(alice, { accept: [a, b] }))).toEqual(FORBIDDEN)
     expect(await rows()).toBe(was)
 
     // The revoke lands in the middle of the answer: after its check for pending grants, before it reaches that one.
@@ -2631,7 +2742,7 @@ describe('answering several grants at once', () => {
       await revoke(c)
       was = await rows()
     }
-    expect((await thrown(answerGrants(payload, as(alice), { accept: [a, c] })))?.status).toBe(403)
+    expect((await thrown(answerAs(alice, { accept: [a, c] })))?.status).toBe(403)
     expect(await rows()).toBe(was)
     expect([await status0(a), await status0(c)]).toEqual(['pending', 'revoked'])
   })
@@ -2640,7 +2751,7 @@ describe('answering several grants at once', () => {
     for (let round = 0; round < 5; round++) {
       const a = await make1({ scopeId: `r-${round}-a` })
       const b = await make1({ scopeId: `r-${round}-b` })
-      const [answered, revoked] = await Promise.allSettled([answerGrants(payload, as(alice), { accept: [a, b] }), revoke(b)])
+      const [answered, revoked] = await Promise.allSettled([answerAs(alice, { accept: [a, b] }), revoke(b)])
       for (const r of [answered, revoked]) if (r.status === 'rejected') expect((r.reason as { status?: number }).status).toBe(403)
       expect(answered.status === 'fulfilled' || revoked.status === 'fulfilled').toBe(true)
       if (revoked.status === 'fulfilled') expect(await status0(b)).toBe('revoked')
@@ -2662,7 +2773,7 @@ describe('answering several grants at once', () => {
       await settle(p)
       const u = (await p.create({ collection: 'users', data: { email: 'n@example.com', password: PW } as never })) as unknown as U
       const g = (await p.create({ collection: 'position-grants' as never, data: { holder: u.id, position: 'steward' } as never })) as never as G
-      await marker(answerGrants(p, as(u), { accept: [g.id] }))
+      await marker(answerAs(u, { accept: [g.id] }, p))
       expect((await pendingOf(p, as(u))).map((x) => x.id)).toEqual([g.id])
     } finally {
       await close(config, 'batchnotx')

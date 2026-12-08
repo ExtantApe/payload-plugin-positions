@@ -2,6 +2,12 @@
 
 Kept by this repo's owning session, per `~/Code/CLAUDE.md`, "Test self-audits". Newest first.
 
+## 2026-12-07: hook ordering and caller identity in a batch
+
+- Promises checked: a refused or failed batch runs no `after` hook; a refused batch writes nothing, even when a host hook loses the transaction; the person answering comes from the signed-in request.
+- Added: six tests (152 in all), each failing before the fix, and the lost-transaction test now covers a `before` hook, which found a grant being saved outside the transaction.
+- Skipped: SQL adapters, a multi-process run, a caller's own commit failing after the hooks have run (the plugin can't see that commit).
+
 ## 2026-12-07: answering several grants at once
 
 - Promises checked: only the holder's own pending grants are listed and answered; no user never means server code; one veto or failure undoes everything, the caller's writes included; a decline gives nothing; a revoke that gets there first stands; input is bounded; no transaction means no batch.
