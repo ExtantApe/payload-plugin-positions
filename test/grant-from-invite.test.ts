@@ -37,9 +37,35 @@ const REFUSED = { name: 'Forbidden', status: 403, message: 'You are not allowed 
 const record = (e: AuditEvent) => {
   audit.push(`${e.phase}:${e.event}`)
 }
-/** The host's `grant` body, as an Invitations offer would call it. */
-const give = async (inviter: unknown, holder: unknown, req: unknown, extra: Record<string, unknown> = {}) =>
+/**
+ * Invitations asks `canAccept` and then `grant` on the same request. This stands for a `canAccept` that said yes on that
+ * request before anything changed, so the checks at grant time are what a test sees.
+ */
+const marked = async (holder: unknown, req: unknown, extra: Record<string, unknown> = {}) => {
+  const keep = { refuse: host.refuse, calls: host.vetoCalls }
+  host.refuse = () => null
+  try {
+    await canAcceptInvite({ holder, positions: [terms(extra)], req } as never)
+  } finally {
+    host.refuse = keep.refuse
+    host.vetoCalls = keep.calls
+  }
+}
+/** The host's `grant` body, as an Invitations offer would call it, after `canAccept` said yes on the same request. */
+const give = async (inviter: unknown, holder: unknown, req: unknown, extra: Record<string, unknown> = {}) => {
+  await marked(holder, req, extra)
+  return grantFromInvite({ inviter, holder, position: terms(extra), req } as never) as Promise<{ grant: string | number }>
+}
+/** `grant` with no `canAccept` before it on that request. */
+const giveUnmarked = async (inviter: unknown, holder: unknown, req: unknown, extra: Record<string, unknown> = {}) =>
   grantFromInvite({ inviter, holder, position: terms(extra), req } as never) as Promise<{ grant: string | number }>
+/** An object whose `id` throws when read, as a broken or hostile host object might. */
+const throwingId = () =>
+  Object.defineProperty({}, 'id', {
+    get() {
+      throw new Error('secret-detail-from-a-getter')
+    },
+  })
 
 /** The host's `canAccept` body, as an Invitations offer would call it. */
 const mayAccept = async (holder: unknown, req: unknown, positions: unknown = [terms()]) => canAcceptInvite({ inviter: staff.id, holder, positions, req } as never)
@@ -197,6 +223,7 @@ describe('grantFromInvite', () => {
       await thrown(give('000000000000000000000000', alice.id, req)), // no such inviter
       await thrown(give(staff.id, '000000000000000000000000', req)), // no such holder
       await thrown(give(null, alice.id, req)), // no inviter at all
+      await thrown(giveUnmarked(staff.id, alice.id, req)), // no canAccept on this request
     ]
     for (const e of seen) expect(e).toEqual(seen[0])
     expect(seen[0]).toMatchObject(REFUSED)
@@ -257,6 +284,68 @@ describe('grantFromInvite', () => {
     expect((await raw('position-grants')).length).toBe(1)
   })
 
+  it('refuses every grant when canAccept didn’t say yes on the same request, before any check', async () => {
+    host.vetoCalls = 0
+    const was = await state()
+    // canAccept never ran.
+    expect(await thrown(giveUnmarked(staff.id, alice.id, await reqAs(null)))).toMatchObject(REFUSED)
+    // canAccept said yes on another request.
+    await marked(alice.id, await reqAs(null))
+    expect(await thrown(giveUnmarked(staff.id, alice.id, await reqAs(null)))).toMatchObject(REFUSED)
+    // canAccept said yes for another holder, or other terms.
+    const req = await reqAs(null)
+    await marked(other.id, req)
+    await marked(alice.id, req, { scopeId: 'p-2' })
+    expect(await thrown(giveUnmarked(staff.id, alice.id, req))).toMatchObject(REFUSED)
+    // canAccept said no: a vetoed minor.
+    const kidReq = await reqAs(null)
+    expect(await canAcceptInvite({ holder: kid.id, positions: [terms()], req: kidReq } as never)).toBe(false)
+    host.vetoCalls = 0
+    expect(await thrown(giveUnmarked(staff.id, kid.id, kidReq))).toMatchObject(REFUSED)
+    expect(host.vetoCalls).toBe(0)
+    expect(await state()).toBe(was)
+    expect(audit).toEqual([])
+  })
+
+  it('uses a canAccept yes once', async () => {
+    const req = await reqAs(null)
+    await marked(alice.id, req)
+    host.canGrant = () => false
+    expect(await thrown(giveUnmarked(staff.id, alice.id, req))).toMatchObject(REFUSED)
+    delete host.canGrant
+    expect(await thrown(giveUnmarked(staff.id, alice.id, req))).toMatchObject(REFUSED)
+    expect((await raw('position-grants')).length).toBe(0)
+  })
+
+  it('takes a scope id given as a number the same as the same id as text', async () => {
+    const req = await reqAs(null)
+    await marked(alice.id, req, { scopeId: 7 })
+    await giveUnmarked(staff.id, alice.id, req, { scopeId: '7' })
+    expect((await raw('position-grants'))[0]).toMatchObject({ scopeId: '7', status: 'active' })
+  })
+
+  it('reads the holder again, so a spoofed holder object counts for nothing', async () => {
+    const spoof = { id: kid.id, underage: false }
+    expect(await mayAccept(spoof, await reqAs(null))).toBe(false)
+    const req = await reqAs(null)
+    await marked(spoof, req)
+    const was = await state()
+    expect(await thrown(giveUnmarked(staff.id, spoof, req))).toMatchObject(REFUSED)
+    expect(await state()).toBe(was)
+    expect(audit).toEqual([])
+  })
+
+  it('answers a throwing getter with the plain refusal, never the error', async () => {
+    const req = await reqAs(null)
+    for (const call of [giveUnmarked(staff.id, throwingId(), req), giveUnmarked(throwingId(), alice.id, req)]) {
+      const e = await thrown(call)
+      expect(e).toMatchObject(REFUSED)
+      expect(JSON.stringify(e)).not.toMatch(/secret/)
+    }
+    expect(await mayAccept(throwingId(), req)).toBe(false)
+    expect(await canAcceptInvite({ holder: alice.id, positions: [{ get position(): string { throw new Error('secret') } }], req } as never)).toBe(false)
+  })
+
   it('refuses with the transactions marker when no transaction opens, before any check, and writes nothing', async () => {
     const was = await state()
     host.vetoCalls = 0
@@ -282,7 +371,7 @@ describe('grantFromInvite', () => {
       await Promise.all(Object.values((bare.db as unknown as { collections: Record<string, { init: () => Promise<unknown> }> }).collections).map((m) => m.init()))
       const granter = await make('granter@example.com', { level: 'staff' }, bare)
       const holder = await make('holder@example.com', { level: 'member' }, bare)
-      await grantFromInvite({ inviter: granter.id, holder: holder.id, position: terms(), req: await reqAs(null, bare) } as never)
+      await give(granter.id, holder.id, await reqAs(null, bare))
       const [row] = await raw('position-grants', bare)
       expect(row).toMatchObject({ status: 'active' })
       // As the README says: with nothing to roll back, a failed accept leaves the grant pending in the inviter's name.
@@ -290,7 +379,7 @@ describe('grantFromInvite', () => {
       host.beforeAccept = () => {
         throw new Error('audit store down')
       }
-      expect(await thrown(grantFromInvite({ inviter: granter.id, holder: second.id, position: terms(), req: await reqAs(null, bare) } as never))).toMatchObject({ status: 403 })
+      expect(await thrown(give(granter.id, second.id, await reqAs(null, bare)))).toMatchObject({ status: 403 })
       const left = (await raw('position-grants', bare)).filter((g) => String(g.holder) === String(second.id))
       expect(left).toHaveLength(1)
       expect(left[0]).toMatchObject({ status: 'pending' })

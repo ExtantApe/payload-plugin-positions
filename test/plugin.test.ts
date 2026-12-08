@@ -1134,7 +1134,7 @@ describe('third review fixes', () => {
 })
 
 describe('plugin', () => {
-  it('leaves a config alone when turned off, and adds one collection otherwise', () => {
+  it('leaves a config alone when turned off, and adds its two collections otherwise', () => {
     const config = { collections: [], secret: 'made-up' } as never
     const off = positions({ enabled: false, positionTypes: [], scopeKinds: [], refuseGrant: false })
     expect(off(config)).toBe(config)
