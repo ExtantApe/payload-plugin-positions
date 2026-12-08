@@ -31,7 +31,7 @@ let payload: Payload
 let mongo: MongoMemoryReplSet
 const mail: PositionMail[] = []
 const audit: string[] = []
-const host: { sendMail?: (m: PositionMail) => unknown; refuse?: (holder: { id: unknown }) => unknown; canGrant?: () => unknown; beforeClaim?: () => unknown } = {}
+const host: { sendMail?: (m: PositionMail) => unknown; refuse?: (holder: { id: unknown }) => unknown; canGrant?: () => unknown; beforeClaim?: () => unknown; beforeConfirm?: () => unknown } = {}
 
 type U = { id: string | number; level?: string }
 let staff: U, alice: U, other: U, kid: U, revoker: U
@@ -94,7 +94,10 @@ const siteOptions = (extra: Partial<PositionsOptions> = {}): PositionsOptions =>
     afterClaim: record,
     beforeInviteRevoked: record,
     afterInviteRevoked: record,
-    beforeContactConfirmed: record,
+    beforeContactConfirmed: async (e) => {
+      await host.beforeConfirm?.()
+      record(e)
+    },
     afterContactConfirmed: record,
   },
   ...extra,
@@ -305,6 +308,17 @@ describe('claiming a code', () => {
     expect(await grants()).toEqual([])
   })
 
+  it('spends no try on a wrong code when nobody, or somebody else, is signed in', async () => {
+    const made = await codeInvite()
+    const wrong = `${made.code.replace(/-/g, '').slice(0, 16)}${'a'.repeat(32)}`
+    for (let i = 0; i < 6; i += 1) {
+      expect(await thrown(claimAs(null, wrong))).toMatchObject(REFUSED)
+      expect(await thrown(claimInvite({ code: wrong, user: as(other), req: await reqAs(alice) } as never))).toMatchObject(REFUSED)
+    }
+    expect((await raw(INVITES))[0]).toMatchObject({ status: 'open', triesLeft: 5 })
+    expect((await claimAs(alice, made.code)).grant).toBeTruthy()
+  })
+
   it('spends tries one at a time when wrong codes arrive together', async () => {
     const made = await codeInvite()
     const wrong = `${made.code.replace(/-/g, '').slice(0, 16)}${'a'.repeat(32)}`
@@ -464,6 +478,22 @@ describe('revoking an invite', () => {
   })
 })
 
+describe('a helper whose transaction never opens', () => {
+  it('refuses with the transactions marker and writes nothing', async () => {
+    const made = await codeInvite()
+    const was = await state()
+    const begin = vi.spyOn(payload.db, 'beginTransaction').mockResolvedValue(null as never)
+    try {
+      const e = (await revokeInvite({ invite: made.id, req: await reqAs(staff) } as never).then(() => null, (err: unknown) => err)) as { status?: number; data?: unknown } | null
+      expect(e?.status).toBe(403)
+      expect(e?.data).toEqual({ refusal: 'transactions-required' })
+    } finally {
+      begin.mockRestore()
+    }
+    expect(await state()).toBe(was)
+  })
+})
+
 describe('contact addresses', () => {
   const tokenOf = () => mail.filter((m) => m.kind === 'confirmContact').at(-1)!.code as string
 
@@ -493,6 +523,47 @@ describe('contact addresses', () => {
     for (let i = 0; i < 5; i += 1) await confirmContact({ token: wrong, user: as(alice), req: await reqAs(alice) } as never).catch(() => null)
     expect(await thrown(confirmContact({ token, user: as(alice), req: await reqAs(alice) } as never))).toMatchObject(REFUSED)
     expect((await raw(CONTACTS))[0]!.confirmedAt ?? null).toBeNull()
+  })
+
+  it('refuses a right token whose tries ran out while it was being confirmed', async () => {
+    await addContact({ position: 'editor', address: 'me@example.com', user: as(alice), req: await reqAs(alice) } as never)
+    const token = tokenOf()
+    const [row] = await raw(CONTACTS)
+    // The checks have passed; the last try is spent before the confirming write.
+    host.beforeConfirm = () => setRaw(CONTACTS, row!._id, { triesLeft: 0 })
+    expect(await thrown(confirmContact({ token, user: as(alice), req: await reqAs(alice) } as never))).toMatchObject(REFUSED)
+    expect((await raw(CONTACTS))[0]!.confirmedAt ?? null).toBeNull()
+  })
+
+  it('never mails a holder the veto would refuse, and answers as for an unconfirmed address', async () => {
+    const offer = async (holder: U) => ((await payload.create({ collection: 'position-grants' as never, data: { holder: holder.id, ...terms() } as never })) as unknown as { id: string }).id
+    const confirmFor = async (user: U) => {
+      await addContact({ position: 'editor', address: `${user === kid ? 'kid' : 'adult'}.contact@example.com`, user: as(user), req: await reqAs(user) } as never)
+      await confirmContact({ token: tokenOf(), user: as(user), req: await reqAs(user) } as never)
+    }
+    const kidGrant = await offer(kid)
+    const unconfirmedGrant = await offer(alice)
+    await addContact({ position: 'editor', address: 'alice.unconfirmed@example.com', user: as(alice), req: await reqAs(alice) } as never)
+    await confirmFor(kid)
+    mail.length = 0
+    const was = await state()
+    const vetoed = await notifyHolder({ grant: kidGrant, about: 'offered', req: await reqAs(staff) } as never)
+    const unconfirmed = await notifyHolder({ grant: unconfirmedGrant, about: 'offered', req: await reqAs(staff) } as never)
+    expect(vetoed).toBe(0)
+    expect(vetoed).toEqual(unconfirmed)
+    expect(mail).toEqual([])
+    expect(await state()).toBe(was)
+    // A veto that throws is a no as well.
+    const adultGrant = await offer(other)
+    await confirmFor(other)
+    mail.length = 0
+    host.refuse = () => {
+      throw new Error('broken')
+    }
+    expect(await notifyHolder({ grant: adultGrant, about: 'offered', req: await reqAs(staff) } as never)).toBe(0)
+    delete host.refuse
+    expect(await notifyHolder({ grant: adultGrant, about: 'offered', req: await reqAs(staff) } as never)).toBe(1)
+    expect(mail.map((m) => m.to)).toEqual(['adult.contact@example.com'])
   })
 
   it('keeps no contact when the confirmation mail fails', async () => {
