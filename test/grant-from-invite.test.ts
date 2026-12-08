@@ -3,7 +3,7 @@ import { MongoMemoryReplSet } from 'mongodb-memory-server'
 import { buildConfig, createLocalReq, getPayload, type Payload } from 'payload'
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 
-import { grantFromInvite, positions, type AuditEvent, type PositionsOptions } from '../src/index.js'
+import { canAcceptInvite, grantFromInvite, positions, type AuditEvent, type PositionsOptions } from '../src/index.js'
 
 /**
  * `grantFromInvite` is the body of a host's `grant` function for an Invitations offer of a position. A made-up site:
@@ -13,7 +13,7 @@ const PW = 'correct-horse-battery'
 let payload: Payload
 let mongo: MongoMemoryReplSet
 const audit: string[] = []
-const host: { canGrant?: () => unknown; refuse?: (holder: { id: unknown }) => unknown; beforeAccept?: () => unknown; vetoCalls?: number } = {}
+const host: { canGrant?: () => unknown; refuse?: (holder: { id: unknown; underage?: boolean }, req: { user?: { id?: unknown } | null }) => unknown; beforeAccept?: () => unknown; vetoCalls?: number } = {}
 
 type U = { id: string | number; level?: string }
 let staff: U, alice: U, other: U, kid: U
@@ -41,15 +41,21 @@ const record = (e: AuditEvent) => {
 const give = async (inviter: unknown, holder: unknown, req: unknown, extra: Record<string, unknown> = {}) =>
   grantFromInvite({ inviter, holder, position: terms(extra), req } as never) as Promise<{ grant: string | number }>
 
+/** The host's `canAccept` body, as an Invitations offer would call it. */
+const mayAccept = async (holder: unknown, req: unknown, positions: unknown = [terms()]) => canAcceptInvite({ inviter: staff.id, holder, positions, req } as never)
+/** A veto that refuses a minor only when the request is signed in as that holder, as the ordinary accept path is. */
+const vetoAsHolder = (holder: { id: unknown; underage?: boolean }, req: { user?: { id?: unknown } | null }) =>
+  String(req.user?.id) === String(holder.id) ? (holder.underage ? 'Not available for this account.' : null) : 'The request is not signed in as the holder.'
+
 const siteOptions = (extra: Partial<PositionsOptions> = {}): PositionsOptions => ({
   positionTypes: [{ value: 'editor', label: 'Editor' }, { value: 'steward', unscoped: true }],
   scopeKinds: [{ value: 'project' }, { value: 'group' }],
   canGrant: (a) => (host.canGrant ? (host.canGrant() as boolean) : (a.user as U).level === 'staff'),
   canRevoke: (a) => (a.user as U).level === 'staff',
   canReadPrivate: ({ user }) => (user as U).level === 'staff',
-  refuseGrant: ({ holder }) => {
+  refuseGrant: ({ holder, req }) => {
     host.vetoCalls = (host.vetoCalls ?? 0) + 1
-    if (host.refuse) return host.refuse(holder as { id: unknown }) as string | null
+    if (host.refuse) return host.refuse(holder as { id: unknown }, req as never) as string | null
     // A minor-style veto: the host keeps anyone flagged underage from holding a position.
     return (holder as { underage?: boolean }).underage ? 'Not available for this account.' : null
   },
@@ -219,6 +225,38 @@ describe('grantFromInvite', () => {
     expect(audit).toEqual(['before:grant'])
   })
 
+  it('runs the early veto signed in as the holder, so beforeGrant never runs for a vetoed minor', async () => {
+    host.refuse = vetoAsHolder
+    const was = await state()
+    expect(await thrown(give(staff.id, kid.id, await reqAs(null)))).toMatchObject(REFUSED)
+    expect(await state()).toBe(was)
+    expect(audit).toEqual([])
+    // The same veto lets an adult through, so it really was asked as the holder.
+    await give(staff.id, alice.id, await reqAs(staff))
+    expect((await raw('position-grants')).length).toBe(1)
+  })
+
+  it('never lets a veto’s own error or reason out', async () => {
+    const req = await reqAs(null)
+    for (const answer of [() => { throw new Error('secret-detail-from-the-host') }, () => 'secret-reason-from-the-host', () => Promise.reject(new TypeError('secret-detail-from-the-host'))]) {
+      host.refuse = answer
+      const e = await thrown(give(staff.id, alice.id, req))
+      expect(e).toEqual(await thrown(give(alice.id, other.id, req)))
+      expect(JSON.stringify(e)).not.toMatch(/secret/)
+    }
+  })
+
+  it('refuses an inviter or holder from another collection than the plugin’s users', async () => {
+    const req = await reqAs(null)
+    const was = await state()
+    expect(await thrown(give(staff.id, { id: alice.id, collection: 'admins' }, req))).toMatchObject(REFUSED)
+    expect(await thrown(give({ id: staff.id, collection: 'admins' }, alice.id, req))).toMatchObject(REFUSED)
+    expect(await state()).toBe(was)
+    // The users collection named outright is fine.
+    await give({ id: staff.id, collection: 'users' }, { id: alice.id, collection: 'users' }, req)
+    expect((await raw('position-grants')).length).toBe(1)
+  })
+
   it('refuses with the transactions marker when no transaction opens, before any check, and writes nothing', async () => {
     const was = await state()
     host.vetoCalls = 0
@@ -257,6 +295,61 @@ describe('grantFromInvite', () => {
     const cold = await getPayload({ config, key: 'gfi-noinit', disableOnInit: true })
     try {
       expect(await thrown(grantFromInvite({ inviter: staff.id, holder: alice.id, position: terms(), req: await reqAs(null, cold) } as never))).toMatchObject(REFUSED)
+    } finally {
+      await cold.db.destroy?.()
+    }
+  })
+})
+
+describe('canAcceptInvite', () => {
+  it('answers exactly true for a holder the veto lets through, and false for a vetoed minor', async () => {
+    const req = await reqAs(null)
+    expect(await mayAccept({ id: alice.id }, req)).toBe(true)
+    expect(await mayAccept(kid.id, req)).toBe(false)
+    // Each offer is asked on its own.
+    host.vetoCalls = 0
+    expect(await mayAccept(alice.id, req, [terms(), terms({ position: 'steward', scopeKind: null, scopeId: null })])).toBe(true)
+    expect(host.vetoCalls).toBe(2)
+  })
+
+  it('asks the veto signed in as the holder, as the accept path does', async () => {
+    host.refuse = vetoAsHolder
+    const req = await reqAs(staff)
+    expect(await mayAccept(alice.id, req)).toBe(true)
+    expect(await mayAccept(kid.id, req)).toBe(false)
+  })
+
+  it('treats a veto that throws or answers anything but null or nothing as a no, and never throws itself', async () => {
+    const req = await reqAs(null)
+    for (const answer of [() => { throw new Error('secret-detail-from-the-host') }, () => false, () => '', () => 0, () => 'no', () => ({})]) {
+      host.refuse = answer
+      expect(await mayAccept(alice.id, req)).toBe(false)
+    }
+  })
+
+  it('says no to a holder it can’t find, one from another collection, no offers, and bad input', async () => {
+    const req = await reqAs(null)
+    expect(await mayAccept('000000000000000000000000', req)).toBe(false)
+    expect(await mayAccept({ id: alice.id, collection: 'admins' }, req)).toBe(false)
+    expect(await mayAccept(null, req)).toBe(false)
+    expect(await mayAccept(alice.id, req, [])).toBe(false)
+    expect(await mayAccept(alice.id, req, 'editor')).toBe(false)
+    expect(await canAcceptInvite(undefined as never)).toBe(false)
+  })
+
+  it('writes nothing and runs no hook', async () => {
+    const was = await state()
+    await mayAccept(alice.id, await reqAs(null))
+    await mayAccept(kid.id, await reqAs(null))
+    expect(await state()).toBe(was)
+    expect(audit).toEqual([])
+  })
+
+  it('says no when start-up was skipped', async () => {
+    const config = await configFor('positions-gfi-noinit-accept')
+    const cold = await getPayload({ config, key: 'gfi-noinit-accept', disableOnInit: true })
+    try {
+      expect(await canAcceptInvite({ holder: alice.id, positions: [terms()], req: await reqAs(null, cold) } as never)).toBe(false)
     } finally {
       await cold.db.destroy?.()
     }
