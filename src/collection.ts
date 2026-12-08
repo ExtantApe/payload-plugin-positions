@@ -105,8 +105,6 @@ const same = (a: unknown, b: unknown) => a !== null && a !== undefined && b !== 
 const lost = () => refuse('The database transaction was lost during this change. Check the grant, then try again.')
 /** The transaction each request was in when its latest grant change began. */
 const began = new WeakMap<PayloadRequest, unknown>()
-/** Requests whose next write to a grant is the one a change is about to make. */
-const writing = new WeakSet<PayloadRequest>()
 /**
  * Throws when the request has left this transaction, or the adapter no longer has it open (a failure on a copy of the
  * request rolls it back and leaves the id behind). What was written in it has been rolled back, and anything written
@@ -253,10 +251,11 @@ export function positionCollections(opts: Required<Pick<PositionsOptions, 'users
       return false
     }
   }
-  /** Writes need a transaction so the history row and the change stand or fall together. */
-  async function needTransaction(req: PayloadRequest) {
+  /** Writes need a transaction so the history row and the change stand or fall together. Returns the one it saw. */
+  async function needTransaction(req: PayloadRequest): Promise<unknown> {
     // The id may still be a promise, and stays one when the adapter has no transactions to give.
-    if (opts.allowWithoutTransactions || (await req.transactionID)) return
+    const id = await req.transactionID
+    if (id || opts.allowWithoutTransactions === true) return id
     req.payload.logger.error('positions: refusing a change because the database has transactions off. Turn them on, or set allowWithoutTransactions.')
     throw new APIError('This can’t be done right now.', 403, { refusal: 'transactions-required' }, true)
   }
@@ -341,7 +340,7 @@ export function positionCollections(opts: Required<Pick<PositionsOptions, 'users
 
   /** A person can't grant themselves a position unless the host opts in. Server code with no user is not a person. */
   const noSelf = (req: PayloadRequest, holder: unknown) => {
-    if (opts.allowSelfGrant) return
+    if (opts.allowSelfGrant === true) return
     const me = signedIn(req)
     if (me && same(me.id, idOf(holder))) throw refuse('You can’t do that for your own account.')
   }
@@ -380,7 +379,6 @@ export function positionCollections(opts: Required<Pick<PositionsOptions, 'users
       // Nor may a veto or a `before` hook of a single change.
       await sameTransaction(req)
       if (operation === 'update' && originalDoc) await claim(req, originalDoc.id)
-      writing.add(req)
       return data
     },
     { [LAST]: true },
@@ -500,8 +498,7 @@ export function positionCollections(opts: Required<Pick<PositionsOptions, 'users
       ],
       beforeChange: [
         async ({ data, originalDoc, operation, req }) => {
-          await needTransaction(req)
-          began.set(req, await req.transactionID)
+          began.set(req, await needTransaction(req))
           const now = Date.now()
           // Only the plugin sets a grant to pending (on create, in beforeValidate, and on a resume or an extension). A client can't, over any API:
           // it would skip the grant check on a resume and let a paused or active grant be lifted by the holder accepting.
@@ -738,8 +735,43 @@ export function guardWrites(payload: { db: object }): void {
   for (const name of ['create', 'updateOne'] as const) {
     const write = db[name].bind(db)
     db[name] = async (args) => {
-      if (args?.collection === GRANTS && args.req && writing.delete(args.req)) await sameTransaction(args.req)
+      if (args?.collection === GRANTS && args.req) await sameTransaction(args.req)
       return write(args)
+    }
+  }
+}
+
+/** One level of grant changes on a request: the request's own, or the hooks of one change. */
+type Level = { req: PayloadRequest; busy: boolean }
+const level = new AsyncLocalStorage<Level>()
+const outermost = new WeakMap<PayloadRequest, Level>()
+
+/**
+ * Refuses a grant change on a request while another one on it is still running. The two would share a transaction, so
+ * a failure in one rolls back the other under its feet, and the first to finish can commit for both. A change made by
+ * a hook of a running change is allowed, one at a time too. The wrapper is on `payload.create` and `payload.update`,
+ * where a throw can be caught: no collection hook runs when a Local API change fails.
+ */
+export function oneAtATime(payload: object): void {
+  type Change = (args: { collection?: string; req?: PayloadRequest }) => Promise<unknown>
+  const api = payload as { create: Change; update: Change; __positionsOneAtATime?: boolean }
+  if (api.__positionsOneAtATime) return
+  api.__positionsOneAtATime = true
+  for (const name of ['create', 'update'] as const) {
+    const change = api[name].bind(api)
+    api[name] = async (args) => {
+      const req = args?.req
+      if (args?.collection !== GRANTS || !req) return change(args)
+      const above = level.getStore()
+      let here = above?.req === req ? above : outermost.get(req)
+      if (!here) outermost.set(req, (here = { req, busy: false }))
+      if (here.busy) throw refuse('Another grant change on this request is still running. Wait for it, then try again.')
+      here.busy = true
+      try {
+        return await level.run({ req, busy: false }, () => change(args))
+      } finally {
+        here.busy = false
+      }
     }
   }
 }

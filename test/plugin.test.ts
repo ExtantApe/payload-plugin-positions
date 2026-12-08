@@ -1152,6 +1152,18 @@ describe('plugin', () => {
     expect(() => positions({ positionTypes: [], scopeKinds: [], refuseGrant: false })(config)).not.toThrow()
   })
 
+  it('refuses at setup an allow option that is not exactly true, false or left out', async () => {
+    const config = { collections: [], secret: 'made-up' } as never
+    const setUp = (name: string, value: unknown) => () => positions({ positionTypes: [], scopeKinds: [], refuseGrant: false, [name]: value } as never)(config)
+    for (const name of ['allowWithoutTransactions', 'allowSelfGrant']) {
+      for (const bad of ['false', 'true', 'yes', '', 0, 1, null, {}, []]) expect(setUp(name, bad), `${name} ${String(bad)}`).toThrow(`${name} must be exactly true or false`)
+      for (const good of [true, false, undefined]) expect(setUp(name, good)).not.toThrow()
+    }
+    // The exported check reads it the same way.
+    const off = { db: { beginTransaction: async () => null } } as never
+    for (const loose of ['false', 'yes', 1, {}]) await expect(checkTransactions(off, loose as never)).rejects.toThrow(/transactions off/)
+  })
+
   it('reads anything but true or a real where from canRead and canReadPrivate as no', async () => {
     const answer: { v: unknown } = { v: true }
     const site = await buildConfig({
@@ -1538,7 +1550,6 @@ describe('seventh review fixes: no bulk update, no leftover bump, clean refusals
     const adult = await pendingFor(alice)
     const rows = (await history()).length
     const before = [await stamps(minor.id), await stamps(adult.id)]
-    expect(before[0]!.updated).toBe(before[0]!.created)
     const bulk = (user: U | null) =>
       payload.update({ collection: 'position-grants' as never, where: { position: { equals: 'editor' } }, data: { status: 'active' } as never, user: (user ? as(user) : undefined) as never, overrideAccess: !user })
     for (const u of [kid, alice, staff, null]) expect(await refused(bulk(u)), String(u?.level)).toMatch(/one at a time/i)
@@ -1547,7 +1558,7 @@ describe('seventh review fixes: no bulk update, no leftover bump, clean refusals
     expect(accepts).toEqual([])
   })
 
-  it('refuses a bulk accept over REST, and updatedAt stays equal to createdAt for a vetoed minor', async () => {
+  it('refuses a bulk accept over REST, and leaves updatedAt alone for a vetoed minor', async () => {
     const minor = await pendingFor(kid)
     const adult = await pendingFor(alice)
     const before = [await stamps(minor.id), await stamps(adult.id)]
@@ -1557,7 +1568,6 @@ describe('seventh review fixes: no bulk update, no leftover bump, clean refusals
       expect(res.body.docs ?? []).toHaveLength(0)
     }
     expect([await stamps(minor.id), await stamps(adult.id)]).toEqual(before)
-    expect(before[0]!.updated).toBe(before[0]!.created)
   })
 
   it('still lets the holder accept one grant by id, and a vetoed minor gets a plain refusal with no bump', async () => {
@@ -2731,6 +2741,107 @@ describe('answering several grants at once', () => {
     }
     expect(await rows()).toBe(was)
     expect(sent).toEqual([])
+  })
+
+  const BUSY = { status: 403, message: 'Another grant change on this request is still running. Wait for it, then try again.' }
+  const changeOn = (req: Req, id: string, status: string) =>
+    payload.update({ collection: 'position-grants' as never, id: id as never, data: { status } as never, overrideAccess: true, req })
+
+  it('refuses a second grant change on a request while the first is running, even as the first loses the transaction', async () => {
+    const [a, b] = await two()
+    const was = await rows()
+    const sent = outbox()
+    const notes = grantsConfig().fields.find((f) => f.name === 'notes')!
+    const hooks = notes.hooks
+    const lose = async ({ originalDoc, req, value }: { originalDoc?: Doc; req: Req; value: unknown }) => {
+      if (originalDoc?.scopeId === 'p-1') await swallow(req)
+      return value
+    }
+    notes.hooks = { ...hooks, beforeChange: [lose] }
+    try {
+      // Several rounds, because the two used to get past the check only some of the time.
+      for (let round = 0; round < 5; round++) {
+        const req = await callers()
+        const [first, second] = await Promise.all([thrown(changeOn(req, a, 'revoked')), thrown(changeOn(req, b, 'revoked'))])
+        expect([first, second]).toEqual([LOST, BUSY])
+        expect(await rows()).toBe(was)
+      }
+    } finally {
+      notes.hooks = hooks
+    }
+    expect(sent).toEqual([])
+    expect(await level()).toBe('member')
+  })
+
+  it('takes grant changes on one request one after another, a change made on the way included', async () => {
+    const [a, b] = await two()
+    const req = await createLocalReq({}, payload)
+    const [first, second] = await Promise.all([thrown(changeOn(req, a, 'revoked')), thrown(changeOn(req, b, 'revoked'))])
+    expect([first, second]).toEqual([null, BUSY])
+    expect([await status0(a), await status0(b)]).toEqual(['revoked', 'pending'])
+    expect(await thrown(changeOn(req, b, 'revoked'))).toBeNull()
+    // A grant past its end is expired by the create that replaces it, on the same request.
+    const old = await make1({ scopeId: 'p-8' })
+    const models = (payload.db as unknown as { collections: Record<string, { updateOne: (f: object, u: object) => Promise<unknown> }> }).collections
+    await models['position-grants']!.updateOne({ _id: old }, { $set: { endsAt: new Date(Date.now() - DAY) } })
+    await payload.create({ collection: 'position-grants' as never, data: { ...base(), scopeId: 'p-8' } as never, req })
+    expect(await status0(old)).toBe('expired')
+  })
+
+  /** Three active grants whose end has passed. */
+  const ended = async () => {
+    const models = (payload.db as unknown as { collections: Record<string, { updateOne: (f: object, u: object) => Promise<unknown> }> }).collections
+    const ids: string[] = []
+    for (const scopeId of ['p-1', 'p-2', 'p-3']) {
+      const { id } = await live({ ...base(), scopeId })
+      await models['position-grants']!.updateOne({ _id: id }, { $set: { endsAt: new Date(Date.now() - DAY) } })
+      ids.push(id)
+    }
+    log.length = 0
+    return ids
+  }
+  /** Runs `work` while a host hook loses the transaction on the second grant to be expired. */
+  const losingSecondExpiry = async (work: () => Promise<void>) => {
+    const hooks = grantsConfig().hooks
+    const was = hooks.afterRead
+    let seenExpired = 0
+    hooks.afterRead = [
+      async ({ doc, req }: { doc: Doc; req: Req }) => {
+        if (doc.status === 'expired' && ++seenExpired === 2) await swallow(req)
+        return doc
+      },
+    ]
+    try {
+      await work()
+    } finally {
+      hooks.afterRead = was
+    }
+  }
+
+  it('stops the sweep when an expiry loses the caller’s transaction', async () => {
+    await ended()
+    const was = await rows()
+    // A job's request has no signed-in user. `callers()` signs in the holder, who can't expire their own grant.
+    const req = await createLocalReq({}, payload)
+    await initTransaction(req)
+    await payload.update({ collection: 'users', id: alice.id, data: { level: 'joined' } as never, req })
+    await losingSecondExpiry(async () => {
+      expect(await thrown(expireGrants(payload, { req }))).toEqual(LOST)
+    })
+    // The first expiry is rolled back with it and the third is never tried. Only the first had run its hook.
+    expect(await rows()).toBe(was)
+    expect(await level()).toBe('member')
+    expect(log.filter((x) => x === 'after:expire')).toHaveLength(1)
+  })
+
+  it('carries the sweep on past a lost transaction when each expiry has its own', async () => {
+    const ids = await ended()
+    await losingSecondExpiry(async () => {
+      expect(await expireGrants(payload)).toBe(2)
+    })
+    expect((await Promise.all(ids.map(status0))).sort()).toEqual(['active', 'expired', 'expired'])
+    expect(((await history()) as unknown as { event: string }[]).filter((h) => h.event === 'expire')).toHaveLength(2)
+    expect(log.filter((x) => x === 'after:expire')).toHaveLength(2)
   })
 
   /** Stands for anything a hook sends outside the database. */

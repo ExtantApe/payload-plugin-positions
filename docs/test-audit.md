@@ -2,6 +2,13 @@
 
 Kept by this repo's owning session, per `~/Code/CLAUDE.md`, "Test self-audits". Newest first.
 
+## 2026-12-07: shared requests, allow options and the sweep
+
+- Promises checked: no grant is saved without its history row when changes share a request; an option that loosens a rule is on only for exactly `true`; the sweep reports no expiry that was rolled back.
+- Added: five tests (167 in all) for a second change on a busy request (five rounds, with the first losing the transaction), changes in turn including the expiry a create makes on the way, stray option values refused at setup, and a sweep that loses a transaction with and without a caller's.
+- Changed: two bulk accept tests no longer expect `updatedAt` to equal `createdAt` on a new grant, since the two can differ by a millisecond. They still check that a refusal leaves `updatedAt` as it was.
+- Skipped: a host's own database calls running beside a grant change on one request (documented as a limit), the one-at-a-time rule with start-up skipped, SQL adapters.
+
 ## 2026-12-07: a transaction lost during a change
 
 - Promises checked: no history row is kept, and no change is reported as saved, when its transaction is gone, single or in a batch; a batch runs no `after` hook then; nothing is written when the loss comes before the write.
