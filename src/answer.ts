@@ -1,6 +1,6 @@
 import { APIError, commitTransaction, createLocalReq, Forbidden, initTransaction, killTransaction, type Payload, type PayloadRequest } from 'payload'
 
-import { holdAfterHooks } from './collection.js'
+import { holdAfterHooks, stillIn } from './collection.js'
 import { holderOf, MAX_ANSWERS } from './helpers.js'
 import { GRANTS, type PayloadLike } from './types.js'
 
@@ -74,9 +74,7 @@ export async function answerGrants(
     if (!transaction) throw new APIError('This can’t be done right now.', 403, { refusal: 'transactions-required' }, true)
     // A hook of the host's that fails a database call and carries on takes the transaction with it. Stop there, so
     // nothing more is saved one by one outside it.
-    const stillOpen = async () => {
-      if ((await req.transactionID) !== transaction) throw new Forbidden(req.t)
-    }
+    const stillOpen = () => stillIn(req, transaction)
 
     // Only the person's own pending grants. Someone who may revoke could otherwise "decline" another person's here.
     // Another person's id, an unknown one and one already answered or revoked all get the same answer.

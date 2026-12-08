@@ -1,6 +1,6 @@
 import type { Config, Payload, Plugin } from 'payload'
 
-import { claimLast, keepNoCopy, mapDuplicateGrant, positionCollections } from './collection.js'
+import { claimLast, guardWrites, keepNoCopy, mapDuplicateGrant, positionCollections } from './collection.js'
 import type { PositionsOptions } from './types.js'
 
 export { answerGrants, type AnsweredGrants, type GrantAnswers } from './answer.js'
@@ -49,6 +49,7 @@ export const positions =
       onInit: async (payload) => {
         await config.onInit?.(payload)
         mapDuplicateGrant(payload)
+        guardWrites(payload)
         claimLast(payload as never)
         keepNoCopy(payload as never)
         await checkTransactions(payload, options.allowWithoutTransactions)

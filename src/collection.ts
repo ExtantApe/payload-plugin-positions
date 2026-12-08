@@ -1,6 +1,6 @@
 import { AsyncLocalStorage } from 'node:async_hooks'
 
-import { APIError, Forbidden, ValidationError, type CollectionBeforeChangeHook, type CollectionBeforeOperationHook, type CollectionConfig, type PayloadRequest, type Where } from 'payload'
+import { APIError, Forbidden, ValidationError, type CollectionAfterOperationHook, type CollectionBeforeChangeHook, type CollectionBeforeOperationHook, type CollectionConfig, type PayloadRequest, type Where } from 'payload'
 
 import { idOf } from './helpers.js'
 import {
@@ -21,7 +21,8 @@ const PENDING = 'A grant is set to pending by the plugin only.'
 const GENERAL = 'This position can’t be granted.'
 const NO_COPY = 'Grants can’t be duplicated. Make a new grant instead.'
 const NO_COPY_HOOK = Symbol.for('positions.noCopy')
-const CLAIM = Symbol.for('positions.claim')
+/** Marks the hooks that have to stay last in their list. */
+const LAST = Symbol.for('positions.claim')
 const LIVE: PositionStatus[] = ['pending', 'active', 'paused']
 /** Payload's own where operators (`validOperators` in payload 3.92). Any other key under a field is not an operator, and the answer is no. */
 const OPERATORS = new Set(['equals', 'not_equals', 'in', 'not_in', 'all', 'exists', 'greater_than', 'greater_than_equal', 'less_than', 'less_than_equal', 'like', 'not_like', 'contains', 'near', 'within', 'intersects'])
@@ -99,6 +100,27 @@ function realIso(v: string): boolean {
 const ms = (v: unknown): number | null => (none(v) ? null : v instanceof Date ? v.getTime() : typeof v === 'string' && realIso(v) ? Date.parse(v) : Number.NaN)
 const dateOk = (v: unknown) => none(v) || !Number.isNaN(ms(v))
 const same = (a: unknown, b: unknown) => a !== null && a !== undefined && b !== null && b !== undefined && String(a) === String(b)
+
+/** The error for a change whose transaction went away: a database call failed and the code around it carried on. */
+const lost = () => refuse('The database transaction was lost during this change. Check the grant, then try again.')
+/** The transaction each request was in when its latest grant change began. */
+const began = new WeakMap<PayloadRequest, unknown>()
+/** Requests whose next write to a grant is the one a change is about to make. */
+const writing = new WeakSet<PayloadRequest>()
+/**
+ * Throws when the request has left this transaction, or the adapter no longer has it open (a failure on a copy of the
+ * request rolls it back and leaves the id behind). What was written in it has been rolled back, and anything written
+ * from then on would be saved on its own.
+ */
+export async function stillIn(req: PayloadRequest, transaction: unknown): Promise<void> {
+  const open = req.payload.db.sessions
+  if ((await req.transactionID) !== transaction || (open && !open[String(transaction)])) throw lost()
+}
+/** The same for the transaction a change began in. One that began with none (`allowWithoutTransactions`) has nothing to lose. */
+async function sameTransaction(req: PayloadRequest): Promise<void> {
+  const was = began.get(req)
+  if (was) await stillIn(req, was)
+}
 
 /** Only the plugin's own code may add a history row. */
 const writingHistory = new AsyncLocalStorage<true>()
@@ -354,12 +376,24 @@ export function positionCollections(opts: Required<Pick<PositionsOptions, 'users
     async ({ data, originalDoc, operation, req }: Parameters<CollectionBeforeChangeHook>[0]) => {
       // In a batch, a hook that has lost the transaction must not leave this row to be written on its own.
       const batch = held.getStore()
-      if (batch?.open && req === batch.req && (await req.transactionID) !== batch.transaction) throw new Forbidden(req.t)
+      if (batch?.open && req === batch.req) await stillIn(req, batch.transaction)
+      // Nor may a veto or a `before` hook of a single change.
+      await sameTransaction(req)
       if (operation === 'update' && originalDoc) await claim(req, originalDoc.id)
+      writing.add(req)
       return data
     },
-    { [CLAIM]: true },
+    { [LAST]: true },
   )
+
+  /** Checks a create or an update once more, after hooks that run later than the history is written. */
+  const savedHook: CollectionAfterOperationHook = Object.assign(
+    async ({ operation, req, result }: Parameters<CollectionAfterOperationHook>[0]) => {
+      if (operation === 'create' || operation === 'updateByID') await sameTransaction(req)
+      return result
+    },
+    { [LAST]: true },
+  ) as unknown as CollectionAfterOperationHook
 
   const grants: CollectionConfig = {
     slug: GRANTS,
@@ -467,6 +501,7 @@ export function positionCollections(opts: Required<Pick<PositionsOptions, 'users
       beforeChange: [
         async ({ data, originalDoc, operation, req }) => {
           await needTransaction(req)
+          began.set(req, await req.transactionID)
           const now = Date.now()
           // Only the plugin sets a grant to pending (on create, in beforeValidate, and on a resume or an extension). A client can't, over any API:
           // it would skip the grant check on a resume and let a paused or active grant be lifted by the holder accepting.
@@ -615,20 +650,22 @@ export function positionCollections(opts: Required<Pick<PositionsOptions, 'users
       afterChange: [
         async ({ doc, previousDoc, operation, req }) => {
           const grant = normalize(doc)
-          const asker = by(req)
-          if (operation === 'create') {
-            await record(req, 'grant', grant)
-            await run('afterGrant', { event: 'grant', phase: 'after', grant, by: actor(req), req }, false)
-          } else if (previousDoc) {
+          // The history row and then the `after` hook, each only while the transaction of the change is still there.
+          const note = async (name: keyof NonNullable<PositionsOptions['audit']>, event: AuditName, previous?: PositionGrant) => {
+            await sameTransaction(req)
+            await record(req, event, grant, previous)
+            await sameTransaction(req)
+            await run(name, { event, phase: 'after', grant, previous, by: actor(req), req }, false)
+          }
+          if (operation === 'create') await note('afterGrant', 'grant')
+          else if (previousDoc) {
             const previous = normalize(previousDoc)
-            for (const event of eventsOf(previous, grant)) {
-              await record(req, event, grant, previous)
-              await run(hookName('after', event), { event, phase: 'after', grant, previous, by: actor(req), req }, false)
-            }
+            for (const event of eventsOf(previous, grant)) await note(hookName('after', event), event, previous)
           }
           return doc
         },
       ],
+      afterOperation: [savedHook],
     },
   }
 
@@ -677,13 +714,34 @@ export function positionCollections(opts: Required<Pick<PositionsOptions, 'users
 /**
  * Moves the write lock to the end of the grants' beforeChange hooks, so a hook another plugin or the host added after
  * this one runs before it. A refusal from such a hook then leaves the row unwritten, with or without transactions.
+ * The plugin's `afterOperation` check moves to the end too, so it sees what a later hook of the host's did.
  */
 export function claimLast(payload: { collections?: Record<string, unknown> }): void {
-  const hooks = (payload.collections?.[GRANTS] as { config?: { hooks?: { beforeChange?: unknown[] } } } | undefined)?.config?.hooks
-  const list = hooks?.beforeChange
-  if (!hooks || !list) return
-  const mine = list.filter((h) => (h as Record<symbol, unknown>)[CLAIM])
-  hooks.beforeChange = [...list.filter((h) => !(h as Record<symbol, unknown>)[CLAIM]), ...mine]
+  const hooks = (payload.collections?.[GRANTS] as { config?: { hooks?: Record<'beforeChange' | 'afterOperation', unknown[] | undefined> } } | undefined)?.config?.hooks
+  if (!hooks) return
+  const last = (h: unknown) => !!(h as Record<symbol, unknown>)[LAST]
+  for (const kind of ['beforeChange', 'afterOperation'] as const) {
+    const list = hooks[kind]
+    if (list) hooks[kind] = [...list.filter((h) => !last(h)), ...list.filter(last)]
+  }
+}
+
+/**
+ * Stops a grant being written once its transaction is gone, where it would be saved on its own with no history row.
+ * Payload runs field hooks after every collection `beforeChange` hook, so the adapter is the only place left to check.
+ */
+export function guardWrites(payload: { db: object }): void {
+  type Write = (args: { collection?: string; req?: PayloadRequest }) => Promise<unknown>
+  const db = payload.db as { create: Write; updateOne: Write; __positionsWrites?: boolean }
+  if (db.__positionsWrites) return
+  db.__positionsWrites = true
+  for (const name of ['create', 'updateOne'] as const) {
+    const write = db[name].bind(db)
+    db[name] = async (args) => {
+      if (args?.collection === GRANTS && args.req && writing.delete(args.req)) await sameTransaction(args.req)
+      return write(args)
+    }
+  }
 }
 
 /**

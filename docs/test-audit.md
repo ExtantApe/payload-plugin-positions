@@ -2,6 +2,13 @@
 
 Kept by this repo's owning session, per `~/Code/CLAUDE.md`, "Test self-audits". Newest first.
 
+## 2026-12-07: a transaction lost during a change
+
+- Promises checked: no history row is kept, and no change is reported as saved, when its transaction is gone, single or in a batch; a batch runs no `after` hook then; nothing is written when the loss comes before the write.
+- Added: ten tests (162 in all) for a loss in the veto, the `before` and `after` audit hooks, host `afterRead`, `afterChange`, `afterOperation` and field hooks, a hook on the history, and a rollback through a copy of the request. The batch tests showed an `accept` row beside a pending grant before the fix. This replaces the claim below that a refused batch writes nothing, which held only for a loss before the write.
+- Known and documented: a single change runs its `after` hook before the commit, so a loss in that hook or a later one comes after the announcement. The tests for a later `afterChange` and `afterOperation` hook pin that.
+- Skipped: SQL adapters, a lost transaction with start-up skipped or with `allowWithoutTransactions`.
+
 ## 2026-12-07: hook ordering and caller identity in a batch
 
 - Promises checked: a refused or failed batch runs no `after` hook; a refused batch writes nothing, even when a host hook loses the transaction; the person answering comes from the signed-in request.

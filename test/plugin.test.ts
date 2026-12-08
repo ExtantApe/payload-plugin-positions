@@ -5,7 +5,7 @@ import { MongoMemoryReplSet } from 'mongodb-memory-server'
 import { buildConfig, commitTransaction, createLocalReq, getPayload, handleEndpoints, initTransaction, killTransaction, ValidationError, type Payload } from 'payload'
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 
-import { mapDuplicateGrant } from '../src/collection.js'
+import { claimLast, mapDuplicateGrant } from '../src/collection.js'
 import { answerGrants, checkTransactions, expireGrants, hasPosition, MAX_ANSWERS, pendingOf, positions, positionsOf, type AuditEvent } from '../src/index.js'
 
 /**
@@ -2425,6 +2425,7 @@ describe('answering several grants at once', () => {
     return e && { status: e.status, message: e.message }
   }
   const FORBIDDEN = { status: 403, message: 'You are not allowed to perform this action.' }
+  const LOST = { status: 403, message: 'The database transaction was lost during this change. Check the grant, then try again.' }
   const level = async () => ((await payload.findByID({ collection: 'users', id: alice.id })) as never as { level: string }).level
   /** A caller's own transaction, with a write of its own already in it. */
   const callers = async () => {
@@ -2568,16 +2569,168 @@ describe('answering several grants at once', () => {
       await e.req.payload.findByID({ collection: 'users', id: '0123456789abcdef01234567', req: e.req }).catch(() => null)
     }
     answers.beforeAccept = lose
-    expect(await thrown(answerAs(alice, { accept: [a, b] }))).toEqual(FORBIDDEN)
+    expect(await thrown(answerAs(alice, { accept: [a, b] }))).toEqual(LOST)
     expect(await rows()).toBe(was)
     expect(accepts.filter((x) => x.startsWith('after'))).toEqual([])
     delete answers.beforeAccept
     // In a caller's transaction the after hooks run before the commit, so one that loses it is refused too.
     answers.afterAccept = lose
     const req = await callers()
-    expect(await thrown(answerGrants(payload, as(alice), { accept: [a, b] }, { req }))).toEqual(FORBIDDEN)
+    expect(await thrown(answerGrants(payload, as(alice), { accept: [a, b] }, { req }))).toEqual(LOST)
     expect(await rows()).toBe(was)
     expect(await level()).toBe('member')
+  })
+
+  type Req = Parameters<typeof killTransaction>[0]
+  type Doc = { scopeId?: string; status?: string }
+  type Hooks = Record<'afterRead' | 'afterChange' | 'afterOperation', unknown[]>
+  const grantsConfig = () =>
+    (payload.collections as unknown as Record<string, { config: { hooks: Hooks; fields: { name?: string; hooks?: { beforeChange?: unknown[] } }[] } }>)['position-grants']!.config
+  /** Fails a database call on the request and carries on, which takes the request's transaction with it. */
+  const swallow = async (req: Req) => {
+    await req.payload!.findByID({ collection: 'users', id: '0123456789abcdef01234567', req }).catch(() => null)
+  }
+  /** A host's own hook on the grants, for as long as `work` runs. It loses the transaction once p-2 is made active. */
+  const withHostHook = async (kind: keyof Hooks, where: 'first' | 'last', work: () => Promise<void>) => {
+    const was = grantsConfig().hooks[kind]
+    const hook = async (a: { doc?: Doc; result?: Doc; req: Req }) => {
+      const doc = a.doc ?? a.result
+      if (doc?.scopeId === 'p-2' && doc.status === 'active') await swallow(a.req)
+      return doc
+    }
+    grantsConfig().hooks[kind] = where === 'first' ? [hook, ...(was ?? [])] : [...(was ?? []), hook]
+    // Start-up puts the plugin's own last `afterOperation` hook behind the host's.
+    if (kind === 'afterOperation') claimLast(payload as never)
+    try {
+      await work()
+    } finally {
+      grantsConfig().hooks[kind] = was
+    }
+  }
+
+  it.each([
+    ['afterRead', 'last'],
+    ['afterChange', 'first'],
+  ] as const)('records and announces nothing in a batch when a host %s hook loses the transaction after the write', async (kind, where) => {
+    const [a, b] = await two()
+    const was = await rows()
+    const sent = outbox()
+    await withHostHook(kind, where, async () => {
+      const own = await thrown(answerAs(alice, { accept: [a, b] }))
+      expect(await rows()).toBe(was)
+      expect(sent).toEqual([])
+      const req = await callers()
+      const joined = await thrown(answerGrants(payload, as(alice), { accept: [a, b] }, { req }))
+      expect(await rows()).toBe(was)
+      expect(sent).toEqual([])
+      expect(await level()).toBe('member')
+      expect([own, joined]).toEqual([LOST, LOST])
+    })
+  })
+
+  it.each([
+    ['afterRead', 'last', false],
+    ['afterChange', 'first', false],
+    ['afterChange', 'last', true],
+    ['afterOperation', 'last', true],
+  ] as const)('never reports a single accept saved when a host %s hook (%s) loses the transaction', async (kind, where, tooLate) => {
+    const [, b] = await two()
+    const was = await rows()
+    const sent = outbox()
+    await withHostHook(kind, where, async () => {
+      for (const who of [alice, null]) expect(await thrown(accept(b, who))).toEqual(LOST)
+    })
+    expect(await rows()).toBe(was)
+    // A hook that runs after the plugin's own is too late to hold the audit hook back.
+    expect(sent).toEqual(tooLate ? ['accepted p-2', 'accepted p-2'] : [])
+  })
+
+  it('announces nothing when a host hook on the history loses the transaction', async () => {
+    const [a] = await two()
+    const was = await rows()
+    const sent = outbox()
+    const hooks = (payload.collections as unknown as Record<string, { config: { hooks: { afterChange: unknown[] } } }>)['position-grant-history']!.config.hooks
+    const kept = hooks.afterChange
+    hooks.afterChange = [
+      async ({ doc, req }: { doc: unknown; req: Req }) => {
+        await swallow(req)
+        return doc
+      },
+    ]
+    try {
+      expect(await thrown(accept(a, alice))).toEqual(LOST)
+    } finally {
+      hooks.afterChange = kept
+    }
+    expect(await rows()).toBe(was)
+    expect(sent).toEqual([])
+  })
+
+  it('sees a transaction rolled back through a copy of the request', async () => {
+    const [a, b] = await two()
+    const was = await rows()
+    const sent = outbox()
+    const hooks = grantsConfig().hooks
+    const kept = hooks.afterRead
+    // The copy shares the transaction, so the failure rolls it back and leaves its id on the request itself.
+    hooks.afterRead = [
+      async ({ doc, req }: { doc: Doc; req: Req }) => {
+        if (doc.status === 'active') await swallow({ ...req } as Req)
+        return doc
+      },
+    ]
+    try {
+      expect(await thrown(accept(a, alice))).toEqual(LOST)
+      expect(await thrown(answerAs(alice, { accept: [a, b] }))).toEqual(LOST)
+    } finally {
+      hooks.afterRead = kept
+    }
+    expect(await rows()).toBe(was)
+    expect(sent).toEqual([])
+  })
+
+  it('refuses a single accept when its own after hook loses the transaction', async () => {
+    const [a] = await two()
+    const was = await rows()
+    answers.afterAccept = (e) => swallow(e.req)
+    expect(await thrown(accept(a, alice))).toEqual(LOST)
+    expect(await rows()).toBe(was)
+  })
+
+  it('writes nothing when the transaction is lost before the write', async () => {
+    const [a] = await two()
+    const was = await rows()
+    const sent = outbox()
+    // In the plugin's `before` audit hook.
+    answers.beforeAccept = (e) => swallow(e.req)
+    expect(await thrown(accept(a, alice))).toEqual(LOST)
+    expect(await rows()).toBe(was)
+    delete answers.beforeAccept
+    // In the host's veto, when it says yes.
+    answers.refuse = (async (x: { req: Req }) => {
+      await swallow(x.req)
+      return null
+    }) as never
+    expect(await thrown(accept(a, alice))).toEqual(LOST)
+    expect(await rows()).toBe(was)
+    delete answers.refuse
+    // In a field hook of the host's, which Payload runs after every collection `beforeChange` hook.
+    const notes = grantsConfig().fields.find((f) => f.name === 'notes')!
+    const hooks = notes.hooks
+    const lose = async ({ req, value }: { req: Req; value: unknown }) => {
+      await swallow(req)
+      return value
+    }
+    notes.hooks = { ...hooks, beforeChange: [lose] }
+    try {
+      expect(await thrown(accept(a, alice))).toEqual(LOST)
+      expect(await thrown(answerAs(alice, { accept: [a] }))).toEqual(LOST)
+      expect(await thrown(grant({ ...base(), scopeId: 'p-9' }))).toEqual(LOST)
+    } finally {
+      notes.hooks = hooks
+    }
+    expect(await rows()).toBe(was)
+    expect(sent).toEqual([])
   })
 
   /** Stands for anything a hook sends outside the database. */
