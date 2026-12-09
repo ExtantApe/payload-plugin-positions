@@ -1,5 +1,8 @@
 # Test audit
 
+## 2026-12-09: release count check
+Before 0.3.0 the suite was run and counted: 326 tests pass (the earlier 195 was a stale count, so README and changelog now say 326). No new gaps; the release adds no code.
+
 Kept by this repo's owning session, per `~/Code/CLAUDE.md`, "Test self-audits". Newest first.
 
 ## 2026-12-08: second security review of grantFromInvite
