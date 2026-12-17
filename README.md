@@ -6,7 +6,7 @@ Positions for Payload: scoped, dated grants people hold on a site, an organizati
 
 ## Agreed scope
 
-The scope agreed with Captive Origins:
+The agreed scope:
 
 - **A position is a scoped, dated grant** that opens tools or portals: on a site, an organization or a project.
 - **One grant table** holds the person, the position type, the scope, start and end dates, who granted it, and an audit trail.
